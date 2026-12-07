@@ -19,8 +19,13 @@ export function getCliPath(): string {
   if (scriptPath) {
     try {
       const resolved = fs.realpathSync(scriptPath);
-      if (resolved.endsWith("cli.js") || resolved.endsWith("cli.ts")) {
+      if (resolved.endsWith("cli.js")) {
         return resolved;
+      }
+      if (resolved.endsWith("cli.ts")) {
+        // Running from sources (tsx): the service needs the compiled entry point
+        const built = path.resolve(path.dirname(resolved), "../dist/cli.js");
+        return fs.existsSync(built) ? built : resolved;
       }
     } catch {
       if (scriptPath.endsWith("cli.js") || scriptPath.endsWith("cli.ts")) {
@@ -36,12 +41,45 @@ export function getCliPath(): string {
     return pkgCli;
   }
 
-  // 3. Fallback to local repo dist/cli.js
-  const candidate = path.resolve(process.cwd(), "dist/cli.js");
-  if (fs.existsSync(candidate)) {
-    return candidate;
+  // 3. A checkout that was built but is being run from its sources
+  return path.resolve(process.cwd(), "dist/cli.js");
+}
+
+/** The entry point the background watcher will run. Throws when wet has not been built. */
+function requireBuiltCli(): string {
+  const cliPath = getCliPath();
+  if (!cliPath.endsWith(".js") || !fs.existsSync(cliPath)) {
+    throw new Error(
+      `Cannot install the background watcher: the compiled command line was not found (${cliPath}). Build wet first ('pnpm run build') and run this command again.`
+    );
   }
-  return path.resolve(getGlobalWetDir(), "../WorthEveryToken/dist/cli.js");
+  return cliPath;
+}
+
+function describeInterval(minutes: number): string {
+  return minutes === 1 ? "minute" : `${minutes} minutes`;
+}
+
+function configuredInterval(): number {
+  try {
+    return Math.max(1, Math.floor(loadGlobalConfig().schedule.watcher_interval_minutes));
+  } catch {
+    return 15;
+  }
+}
+
+/**
+ * Environment the background watcher needs to behave like the shell it was installed from:
+ * the PATH that finds the provider CLI, and the variables that relocate wet's or the provider's
+ * state. Nothing else is copied (no secrets end up in a unit file).
+ */
+function serviceEnvironment(): Array<[string, string]> {
+  const entries: Array<[string, string]> = [["PATH", process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"]];
+  for (const key of ["WET_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) {
+    const value = process.env[key]?.trim();
+    if (value) entries.push([key, value]);
+  }
+  return entries;
 }
 
 export async function isSystemdUserAvailable(): Promise<boolean> {
@@ -70,8 +108,8 @@ export async function installBackgroundWatcher(intervalMinutes?: number): Promis
 }> {
   const globalCfg = loadGlobalConfig();
   const interval = Math.max(1, Math.floor(intervalMinutes ?? globalCfg.schedule.watcher_interval_minutes ?? 15));
+  const cliPath = requireBuiltCli();
   const systemdAvailable = await isSystemdUserAvailable();
-  const cliPath = getCliPath();
   const nodePath = process.execPath;
   const username = process.env.USER ?? os.userInfo().username;
 
@@ -86,8 +124,10 @@ export async function installBackgroundWatcher(intervalMinutes?: number): Promis
       ? `OnCalendar=*:0/${interval}`
       : `OnUnitActiveSec=${interval}m`;
 
-    const escapedPath = (process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin").replace(/"/g, '\\"');
     const quoteArg = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
+    const environmentLines = serviceEnvironment()
+      .map(([key, value]) => `Environment="${key}=${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`)
+      .join("\n");
 
     const serviceContent = `[Unit]
 Description=WorthEveryToken Background Watcher
@@ -96,7 +136,8 @@ After=network.target
 [Service]
 Type=oneshot
 ExecStart=${quoteArg(nodePath)} ${quoteArg(cliPath)} watch
-Environment="PATH=${escapedPath}"
+${environmentLines}
+Nice=10
 StandardOutput=journal
 StandardError=journal
 `;
@@ -128,7 +169,7 @@ WantedBy=timers.target
     logger.info({ interval }, "Successfully installed wet-watch systemd --user timer");
     return {
       method: "systemd",
-      message: `systemd --user timer installed and enabled (runs every ${interval} minutes).`,
+      message: `systemd --user timer installed and enabled (runs every ${describeInterval(interval)}).`,
       lingerWarning
     };
   }
@@ -136,7 +177,10 @@ WantedBy=timers.target
   // Fallback to crontab
   const logPath = path.join(getGlobalWetDir(), "watch.log");
   const cronExpr = interval < 60 ? `*/${interval} * * * *` : `0 */${Math.max(1, Math.floor(interval / 60))} * * *`;
-  const cronLine = `${cronExpr} "${nodePath}" "${cliPath}" watch >> "${logPath}" 2>&1 # wet-watch`;
+  const cronEnv = serviceEnvironment()
+    .map(([key, value]) => `${key}='${value.replace(/'/g, "'\\''").replace(/%/g, "\\%")}'`)
+    .join(" ");
+  const cronLine = `${cronExpr} ${cronEnv} "${nodePath}" "${cliPath}" watch >> "${logPath}" 2>&1 # wet-watch`;
 
   let currentCrontab = "";
   try {
@@ -158,7 +202,7 @@ WantedBy=timers.target
   logger.info("Successfully installed wet-watch in crontab");
   return {
     method: "cron",
-    message: "Watch job installed in crontab (runs every 15 minutes)."
+    message: `Watch job installed in crontab (runs every ${describeInterval(interval)}).`
   };
 }
 
@@ -220,7 +264,7 @@ export async function getWatcherStatus(): Promise<WatcherServiceStatus> {
         installed: true,
         method: "systemd",
         active: true,
-        details: "systemd --user timer active (every 15m)"
+        details: `systemd --user timer active (every ${describeInterval(configuredInterval())})`
       };
     }
   } catch {
@@ -235,7 +279,7 @@ export async function getWatcherStatus(): Promise<WatcherServiceStatus> {
         installed: true,
         method: "cron",
         active: true,
-        details: "Crontab job active (every 15m)"
+        details: `Crontab job active (every ${describeInterval(configuredInterval())})`
       };
     }
   } catch {

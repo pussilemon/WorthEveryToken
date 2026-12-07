@@ -5,6 +5,7 @@ import { execa } from "execa";
 import type { ProviderId, WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
 import { getZonedDateParts } from "../utils/time.js";
+import { getProviderHome } from "../utils/provider-home.js";
 
 export interface ActivityCheckResult {
   active: boolean;
@@ -14,56 +15,112 @@ export interface ActivityCheckResult {
 const EXCLUDED_WORKTREE_PATTERN =
   /\.wet|wet-worktrees|wet-audit-worktree|wet-audit-head|--wet-|-wet-worktrees-|-wet-audit-/;
 
-export async function hasInteractiveCliProcess(
-  provider: ProviderId,
-  customBinary?: string
-): Promise<boolean> {
-  try {
-    const { stdout } = await execa("ps", ["-eo", "pid,ppid,comm,args"], { timeout: 3000 });
-    const currentPid = process.pid;
-    const lines = stdout.split("\n");
+const GENERIC_INTERPRETERS = new Set([
+  "node", "nodejs", "bun", "deno", "npx", "pnpm", "npm", "yarn", "python", "python3", "uv", "uvx",
+  "ruby", "perl", "php", "java", "bash", "sh", "zsh", "fish", "env", "docker", "podman"
+]);
 
-    const targetToken =
-      provider === "custom"
-        ? customBinary
-          ? path.basename(customBinary).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-          : null
-        : provider;
+export interface ProviderProcess {
+  pid: number;
+  /** Controlling terminal as printed by ps (e.g. "pts/3"), or null when the process has none */
+  tty: string | null;
+  line: string;
+}
 
-    if (!targetToken) {
-      return false;
+/**
+ * Finds processes of the provider CLI that were not started by wet itself.
+ * Expects the output of `ps -eo pid,ppid,tty,comm,args`.
+ */
+export function findProviderProcesses(psOutput: string, targetToken: string, selfPid: number): ProviderProcess[] {
+  const cliRegex = new RegExp(`(^|[\\s/])${targetToken}(\\s|$)`, "i");
+  const rows: Array<{ pid: number; ppid: number; tty: string; comm: string; cmdArgs: string; line: string }> = [];
+
+  for (const line of psOutput.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    const pid = parseInt(parts[0] ?? "", 10);
+    const ppid = parseInt(parts[1] ?? "", 10);
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue;
+    rows.push({ pid, ppid, tty: parts[2] ?? "?", comm: parts[3] ?? "", cmdArgs: parts.slice(4).join(" "), line: trimmed });
+  }
+
+  // Everything below our own process is an agent we launched, never the user
+  const parentOf = new Map(rows.map((r) => [r.pid, r.ppid]));
+  const isOwnDescendant = (pid: number): boolean => {
+    let current: number | undefined = pid;
+    for (let depth = 0; depth < 64 && current !== undefined && current > 1; depth++) {
+      if (current === selfPid) return true;
+      current = parentOf.get(current);
+    }
+    return false;
+  };
+
+  const found: ProviderProcess[] = [];
+  for (const row of rows) {
+    if (isOwnDescendant(row.pid)) continue;
+
+    // Exclude ONLY our own wet daemon/runner commands (not arbitrary repos containing "wet" in cwd)
+    if (
+      /\bwet\s+(?:watch|run|audit|probe|status|arm|disarm|doctor)\b/i.test(row.cmdArgs) ||
+      /[\\/](?:dist|src)[\\/]cli\.(?:js|ts)\s+(?:watch|run|audit)\b/i.test(row.cmdArgs) ||
+      row.cmdArgs.includes("--output-format stream-json") ||
+      /\bvitest\b/i.test(row.cmdArgs)
+    ) {
+      continue;
     }
 
-    const cliRegex = new RegExp(`(^|[\\s/])${targetToken}(\\s|$)`, "i");
+    if (cliRegex.test(row.comm) || cliRegex.test(row.cmdArgs)) {
+      // Headless wet workers left behind by another wet process
+      if (/\s(-p|--print)\s/.test(row.cmdArgs) && row.cmdArgs.includes("<WET_")) continue;
+      found.push({ pid: row.pid, tty: row.tty === "?" || row.tty === "-" ? null : row.tty, line: row.line });
+    }
+  }
+  return found;
+}
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const parts = trimmed.split(/\s+/);
-      const pid = parseInt(parts[0] ?? "0", 10);
-      const ppid = parseInt(parts[1] ?? "0", 10);
-      const comm = parts[2] ?? "";
-      const cmdArgs = parts.slice(3).join(" ");
+/**
+ * Milliseconds since the terminal last saw input or output, like the IDLE column of `w`.
+ * Returns null when it cannot be measured.
+ */
+export function getTtyIdleMs(tty: string, nowMs = Date.now()): number | null {
+  try {
+    const stat = fs.statSync(path.join("/dev", tty));
+    return Math.max(0, nowMs - Math.max(stat.atimeMs, stat.mtimeMs));
+  } catch {
+    return null;
+  }
+}
 
-      // Exclude self and child process spawned directly by current PID
-      if (pid === currentPid || ppid === currentPid) continue;
+/**
+ * True when the user is working in an interactive session of the provider CLI right now. A session
+ * left open in a terminal that nobody touched for `idleMinutes` does not count: otherwise a
+ * forgotten terminal would keep wet from ever running.
+ */
+export async function hasInteractiveCliProcess(
+  provider: ProviderId,
+  customBinary?: string,
+  idleMinutes = 15
+): Promise<boolean> {
+  try {
+    const customName = customBinary ? path.basename(customBinary) : null;
+    // A custom provider started through a generic interpreter cannot be told apart from any
+    // other program of the user: only a dedicated CLI name is a usable signal.
+    const targetToken =
+      provider === "custom"
+        ? customName && !GENERIC_INTERPRETERS.has(customName.toLowerCase())
+          ? customName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          : null
+        : provider;
+    if (!targetToken) return false;
 
-      // Exclude ONLY our own wet daemon/runner commands (not arbitrary repos containing "wet" in cwd)
-      if (
-        /\bwet\s+(?:watch|run|audit|probe|status|arm|disarm)\b/i.test(cmdArgs) ||
-        /[\\/](?:dist|src)[\\/]cli\.(?:js|ts)\s+(?:watch|run|audit)\b/i.test(cmdArgs) ||
-        cmdArgs.includes("--output-format stream-json") ||
-        /\bvitest\b/i.test(cmdArgs)
-      ) {
-        continue;
-      }
-
-      if (cliRegex.test(comm) || cliRegex.test(cmdArgs)) {
-        // Do not confuse non-interactive wet worker invocations (containing AGY_HEADLESS / -p / --print)
-        if (/\s(-p|--print)\s/.test(cmdArgs) && cmdArgs.includes("<WET_")) {
-          continue;
-        }
-        logger.debug({ line: trimmed }, "Detected active interactive AI process");
+    const { stdout } = await execa("ps", ["-eo", "pid,ppid,tty,comm,args"], { timeout: 3000 });
+    for (const proc of findProviderProcesses(stdout, targetToken, process.pid)) {
+      // No terminal: an IDE or app helper. Whether a human is behind it shows in the session logs.
+      if (!proc.tty) continue;
+      const idleMs = getTtyIdleMs(proc.tty);
+      if (idleMs === null || idleMs < idleMinutes * 60_000) {
+        logger.debug({ line: proc.line, idleMs }, "Detected active interactive AI process");
         return true;
       }
     }
@@ -105,7 +162,7 @@ export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId
 
     // 1. Claude projects JSONL logs (default if provider omitted for backward compatibility)
     if (!provider || provider === "claude") {
-      if (findRecentFileInDir(path.join(home, ".claude", "projects"), thresholdMs, [".jsonl"])) {
+      if (findRecentFileInDir(path.join(getProviderHome("claude"), "projects"), thresholdMs, [".jsonl"])) {
         return true;
       }
     }
@@ -124,7 +181,7 @@ export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId
 
     // 3. Codex CLI session logs
     if (provider === "codex") {
-      if (findRecentFileInDir(path.join(home, ".codex", "sessions"), thresholdMs, [".jsonl"])) {
+      if (findRecentFileInDir(path.join(getProviderHome("codex"), "sessions"), thresholdMs, [".jsonl"])) {
         return true;
       }
     }
@@ -142,16 +199,24 @@ export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId
   }
 }
 
+/**
+ * True when the developer worked in this checkout during the last `idleMinutes`: a file with
+ * uncommitted changes was saved, or HEAD moved (commit, checkout, pull, rebase...).
+ *
+ * Only what Git considers part of the project counts. Build output, caches, logs and editor state
+ * are usually git-ignored and keep changing while nobody is at the keyboard (a dev server, an IDE
+ * left open): looking at them would keep wet from ever running.
+ */
 export async function hasRecentRepoEdits(repoPath: string, idleMinutes = 10): Promise<boolean> {
   try {
     const thresholdMs = Date.now() - idleMinutes * 60_000;
 
-    // 1. Check uncommitted changes with null-delimiter (-z) and all untracked files (-uall)
-    const { stdout } = await execa(
-      "git",
-      ["status", "--porcelain", "-uall", "-z"],
-      { cwd: repoPath, timeout: 5000 }
-    );
+    // 1. Uncommitted changes (tracked and untracked, not ignored) saved recently.
+    //    --no-optional-locks: a background check must never take the index lock from the user.
+    const { stdout } = await execa("git", ["--no-optional-locks", "status", "--porcelain", "-uall", "-z"], {
+      cwd: repoPath,
+      timeout: 15_000
+    });
     const rawParts = stdout.split("\0");
     const pathsToCheck: string[] = [];
 
@@ -166,65 +231,41 @@ export async function hasRecentRepoEdits(repoPath: string, idleMinutes = 10): Pr
         pathsToCheck.push(filePath);
       }
 
-      // If rename/copy, the next token in -z is the target path
+      // If rename/copy, the next token in -z is the original path
       if ((status.includes("R") || status.includes("C")) && i + 1 < rawParts.length) {
         i++;
-        const nextPath = rawParts[i];
-        if (nextPath && !nextPath.startsWith(".wet")) {
-          pathsToCheck.push(nextPath);
-        }
       }
     }
 
     for (const relPath of pathsToCheck) {
-      const fullPath = path.resolve(repoPath, relPath);
       try {
-        if (fs.existsSync(fullPath)) {
-          const stats = fs.statSync(fullPath);
-          if (stats.mtimeMs >= thresholdMs) {
-            logger.debug({ relPath, mtimeMs: stats.mtimeMs, thresholdMs }, "Detected active recent repo edit");
-            return true;
-          }
+        const stats = fs.statSync(path.resolve(repoPath, relPath));
+        if (stats.mtimeMs >= thresholdMs) {
+          logger.debug({ relPath, mtimeMs: stats.mtimeMs, thresholdMs }, "Detected active recent repo edit");
+          return true;
         }
       } catch {
-        // Ignore file access errors
+        // Deleted files have no mtime: the HEAD log below covers what was done with them
       }
     }
 
-    // 2. Recursively check recent mtime on committed working-tree files (excluding .git, .wet, node_modules, dist)
-    const ignoredDirs = new Set([".git", ".wet", "node_modules", ".venv", "venv", "dist"]);
-    const hasRecentFileInTree = (dir: string, depth: number): boolean => {
-      if (depth > 8) return false;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return false;
+    // 2. HEAD of this checkout moved recently. wet works in its own worktrees, which keep their
+    //    own HEAD logs, so this file only changes when the developer does something.
+    const { stdout: headLogPath } = await execa("git", ["rev-parse", "--git-path", "logs/HEAD"], {
+      cwd: repoPath,
+      timeout: 5000
+    });
+    try {
+      const headLog = path.resolve(repoPath, headLogPath.trim());
+      if (fs.statSync(headLog).mtimeMs >= thresholdMs) {
+        logger.debug({ headLog }, "Detected recent Git activity in the user's checkout");
+        return true;
       }
-      for (const entry of entries) {
-        if (ignoredDirs.has(entry.name)) continue;
-        const fullPath = path.join(dir, entry.name);
-        try {
-          if (entry.isDirectory()) {
-            if (hasRecentFileInTree(fullPath, depth + 1)) return true;
-          } else if (entry.isFile()) {
-            const stats = fs.statSync(fullPath);
-            if (stats.mtimeMs >= thresholdMs) {
-              return true;
-            }
-          }
-        } catch {
-          // Ignore access errors
-        }
-      }
-      return false;
-    };
-
-    if (hasRecentFileInTree(repoPath, 0)) {
-      return true;
+    } catch {
+      // No reflog (disabled or brand-new repository)
     }
   } catch {
-    // Ignore git errors
+    // Not a Git repository or Git unavailable: nothing to go by
   }
   return false;
 }
@@ -296,7 +337,11 @@ export async function checkUserActivity(
   options?: CheckUserActivityOptions
 ): Promise<ActivityCheckResult> {
   // 1. Interactive CLI process check
-  const interactiveCli = await hasInteractiveCliProcess(provider, config.custom_provider?.binary);
+  const interactiveCli = await hasInteractiveCliProcess(
+    provider,
+    config.custom_provider?.binary,
+    config.schedule.user_idle_minutes
+  );
   if (interactiveCli) {
     return { active: true, reason: "Interactive AI CLI session detected" };
   }

@@ -10,15 +10,28 @@ import { getZonedDateParts, zonedWallTimeToUtc } from "../utils/time.js";
 
 export { QuotaBucketSchema, QuotaTopologyTypeSchema };
 
+/**
+ * One independently spendable quota: a cycle cap (primary) with the rolling window that throttles
+ * it (sub-window). Accounts with per-model limits have one pool per model, best model first.
+ */
+export interface QuotaPool {
+  /** Model (or model family) this pool pays for; null for an account-wide pool */
+  model: string | null;
+  primary: QuotaBucket | null;
+  subWindow: QuotaBucket | null;
+}
+
 export interface QuotaTopology {
   type: QuotaTopologyType;
   primaryBucket: QuotaBucket | null;
   subWindowBucket: QuotaBucket | null;
   modelBuckets: QuotaBucket[];
   buckets: QuotaBucket[];
+  /** Spendable pools in order of preference (absent on hand-built topologies) */
+  pools?: QuotaPool[];
 }
 
-// Known model quality ranking (higher index = higher quality)
+// Known model quality ranking (higher = better). Unknown names rank in the middle.
 const MODEL_QUALITY_ORDER: Record<string, number> = {
   "gemini-4-hydrogen-xhigh": 105,
   "claude-opus-4-6-thinking": 102,
@@ -41,6 +54,17 @@ const MODEL_QUALITY_ORDER: Record<string, number> = {
   haiku: 60
 };
 
+function modelQuality(model: string | null): number {
+  return model ? (MODEL_QUALITY_ORDER[model.toLowerCase()] ?? 50) : 50;
+}
+
+/** Of two limits that apply at the same time, the fuller one is the one that binds. */
+function bindingBucket(a: QuotaBucket | null, b: QuotaBucket | null): QuotaBucket | null {
+  if (!a) return b;
+  if (!b) return a;
+  return b.usedPct > a.usedPct ? b : a;
+}
+
 export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
   if (!buckets || buckets.length === 0) {
     return {
@@ -48,37 +72,54 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
       primaryBucket: null,
       subWindowBucket: null,
       modelBuckets: [],
-      buckets: []
+      buckets: [],
+      pools: []
     };
   }
 
-  // 1. Check for MULTI_BUCKET_CASCADE: 2 or more buckets with scope === "model" and distinct models
+  const accountPrimary = buckets.find((b) => b.scope === "account" && b.role === "primary") ?? null;
+  const accountSub = buckets.find((b) => b.scope === "account" && b.role === "sub_window") ?? null;
+
+  // 1. MULTI_BUCKET_CASCADE: limits for two or more distinct models
   const modelBuckets = buckets.filter((b) => b.scope === "model" && b.model !== null);
   const distinctModels = new Set(modelBuckets.map((b) => b.model!.toLowerCase()));
 
   if (distinctModels.size >= 2) {
     // Sort model buckets by quality priority (highest to lowest)
-    const sortedModelBuckets = [...modelBuckets].sort((a, b) => {
-      const qA = MODEL_QUALITY_ORDER[a.model!.toLowerCase()] ?? 50;
-      const qB = MODEL_QUALITY_ORDER[b.model!.toLowerCase()] ?? 50;
-      return qB - qA;
-    });
+    const sortedModelBuckets = [...modelBuckets].sort((a, b) => modelQuality(b.model) - modelQuality(a.model));
+
+    const pools: QuotaPool[] = [];
+    for (const bucket of sortedModelBuckets) {
+      const key = bucket.model!.toLowerCase();
+      if (pools.some((p) => p.model?.toLowerCase() === key)) continue;
+      const own = sortedModelBuckets.filter((b) => b.model!.toLowerCase() === key);
+      pools.push({
+        model: bucket.model,
+        // An account-wide limit caps every model: the fuller of the two is the real limit
+        primary: bindingBucket(own.find((b) => b.role === "primary") ?? null, accountPrimary),
+        subWindow: bindingBucket(own.find((b) => b.role === "sub_window") ?? null, accountSub)
+      });
+    }
 
     const primary = sortedModelBuckets.find((b) => b.role === "primary") ?? sortedModelBuckets[0] ?? null;
-    const sub = sortedModelBuckets.find((b) => b.role === "sub_window") ?? null;
+    const firstPool = pools[0];
 
     return {
       type: "MULTI_BUCKET_CASCADE",
       primaryBucket: primary,
-      subWindowBucket: sub,
+      subWindowBucket: firstPool?.subWindow ?? sortedModelBuckets.find((b) => b.role === "sub_window") ?? null,
       modelBuckets: sortedModelBuckets,
-      buckets
+      buckets,
+      pools
     };
   }
 
   // 2. Check for TWO_TIER_WINDOW: at least one primary and one sub_window
   const primaryBucket = buckets.find((b) => b.role === "primary") ?? null;
   const subWindowBucket = buckets.find((b) => b.role === "sub_window") ?? null;
+  const singlePool = (primary: QuotaBucket | null, sub: QuotaBucket | null): QuotaPool[] => [
+    { model: modelBuckets[0]?.model ?? null, primary, subWindow: sub }
+  ];
 
   if (primaryBucket && subWindowBucket) {
     return {
@@ -86,7 +127,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
       primaryBucket,
       subWindowBucket,
       modelBuckets,
-      buckets
+      buckets,
+      pools: singlePool(primaryBucket, subWindowBucket)
     };
   }
 
@@ -99,7 +141,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
         primaryBucket: single,
         subWindowBucket: null,
         modelBuckets,
-        buckets
+        buckets,
+        pools: singlePool(single, null)
       };
     } else {
       return {
@@ -107,7 +150,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
         primaryBucket: null,
         subWindowBucket: single,
         modelBuckets,
-        buckets
+        buckets,
+        pools: singlePool(null, single)
       };
     }
   }
@@ -119,7 +163,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
       primaryBucket,
       subWindowBucket: null,
       modelBuckets,
-      buckets
+      buckets,
+      pools: singlePool(primaryBucket, null)
     };
   }
 
@@ -130,7 +175,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
       primaryBucket: null,
       subWindowBucket,
       modelBuckets,
-      buckets
+      buckets,
+      pools: singlePool(null, subWindowBucket)
     };
   }
 
@@ -139,7 +185,8 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
     primaryBucket: null,
     subWindowBucket: null,
     modelBuckets,
-    buckets
+    buckets,
+    pools: []
   };
 }
 
@@ -194,8 +241,8 @@ export function synthesizeFallbackBuckets(
   now: Date,
   state?: MachineState | null
 ): QuotaBucket[] {
-  // Fail-closed rule: if auto_detect_reset is true AND fallback_schedule_confirmed is false,
-  // return [] so Level 5 FAIL_CLOSED_UNKNOWN_RESET continues to block unconfirmed starts.
+  // Fail-closed rule: an unconfirmed schedule is a guess, and wet never burns tokens on a guess.
+  // (`auto_detect_reset: false` is the legacy way of saying "use my manual schedule".)
   if (config.schedule.auto_detect_reset && !config.schedule.fallback_schedule_confirmed) {
     return [];
   }

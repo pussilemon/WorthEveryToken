@@ -85,8 +85,7 @@ describe("CycleGuard (5 Zero-Bleed Defense Levels)", () => {
       const adapter = new CustomAdapter({
         binary: "bash",
         audit_args: ["-c", "sleep 10"],
-        exec_args: ["-c", "sleep 10"],
-        use_pty: false
+        exec_args: ["-c", "sleep 10"]
       });
 
       const start = Date.now();
@@ -101,7 +100,7 @@ describe("CycleGuard (5 Zero-Bleed Defense Levels)", () => {
       // Should terminate near 400ms, definitely not wait 10 seconds!
       expect(elapsed).toBeLessThan(3000);
       expect(result.status).toBe("FAILED");
-      expect(result.error).toContain("timed out");
+      expect(result.error).toMatch(/exceeded the \d+ms time limit/);
     });
   });
 

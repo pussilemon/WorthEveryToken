@@ -7,10 +7,20 @@ import {
   parseUsageText,
   resolveEffectiveTimeoutMs,
   buildDeadlineExpiredResult,
-  finalizeAdapterExecution
+  finalizeAdapterExecution,
+  fitPromptToArgv,
+  writeTranscript,
+  formatTimeLimit
 } from "./agent-adapter.js";
 import type { CustomProviderConfig, WetGlobalConfig } from "../config/schema.js";
 
+const PROMPT_PLACEHOLDER = "{{PROMPT}}";
+
+/**
+ * Drives any headless coding CLI described in `custom_provider`. The prompt replaces `{{PROMPT}}`
+ * in the configured arguments; when no argument contains the placeholder it is written to the
+ * tool's standard input instead (no argv size limit).
+ */
 export class CustomAdapter implements AgentAdapter {
   public readonly provider = "custom" as const;
   private readonly config: CustomProviderConfig;
@@ -18,15 +28,14 @@ export class CustomAdapter implements AgentAdapter {
   constructor(config?: CustomProviderConfig) {
     this.config = config ?? {
       binary: "custom-ai",
-      audit_args: ["-p", "{{PROMPT}}"],
-      exec_args: ["-p", "{{PROMPT}}"],
-      use_pty: false
+      audit_args: ["-p", PROMPT_PLACEHOLDER],
+      exec_args: ["-p", PROMPT_PLACEHOLDER]
     };
   }
 
   public async checkInstalled(): Promise<{ available: boolean; version?: string; binaryPath?: string }> {
     try {
-      const { stdout } = await execa(this.config.binary, ["--version"]);
+      const { stdout } = await execa(this.config.binary, ["--version"], { timeout: 15_000, stdin: "ignore" });
       return { available: true, version: stdout.trim(), binaryPath: this.config.binary };
     } catch {
       return { available: false };
@@ -35,7 +44,8 @@ export class CustomAdapter implements AgentAdapter {
 
   public getTopModelProfile(config: WetGlobalConfig): { model: string; effort?: string; extraFlags: string[] } {
     return {
-      model: config.model_override && config.model_override !== "auto" ? config.model_override : "custom-top",
+      // The command line in `custom_provider` decides the model: wet only labels it
+      model: config.model_override && config.model_override !== "auto" ? config.model_override : "auto",
       effort: config.reasoning_effort,
       extraFlags: []
     };
@@ -46,10 +56,10 @@ export class CustomAdapter implements AgentAdapter {
     let snippet = "";
     if (this.config.usage_cmd && this.config.usage_cmd.trim().length > 0) {
       try {
-        const { stdout } = await execa(this.config.usage_cmd, { shell: true, timeout: 8000 });
+        const { stdout } = await execa(this.config.usage_cmd, { shell: true, timeout: 30_000, stdin: "ignore", reject: false });
         snippet = stdout;
       } catch {
-        // Fallback
+        // The command could not be started: reported below as "no figures"
       }
     }
     const parsed = parseUsageText(snippet);
@@ -62,51 +72,65 @@ export class CustomAdapter implements AgentAdapter {
       weeklyResetAt: parsed.weeklyResetAt,
       window5hUsedPct: parsed.window5hUsedPct,
       window5hResetAt: parsed.window5hResetAt,
-      rawSnippet: snippet.slice(0, 300)
+      rawSnippet: snippet.slice(0, 300),
+      ...(parsed.buckets.length === 0
+        ? {
+            note: this.config.usage_cmd
+              ? "custom_provider.usage_cmd printed no recognisable quota figures"
+              : "No custom_provider.usage_cmd configured: confirm the reset schedule in Settings"
+          }
+        : {})
     };
   }
 
-  private replacePrompt(args: string[] | undefined, prompt: string): string[] {
-    if (!args || !Array.isArray(args)) {
-      return ["-p", prompt];
+  /** Builds the command line and tells whether the prompt has to go through standard input. */
+  private buildInvocation(template: string[] | undefined, prompt: string): { args: string[]; stdinPrompt: string | null } {
+    if (!template || !Array.isArray(template)) {
+      return { args: ["-p", fitPromptToArgv(prompt)], stdinPrompt: null };
     }
-    return args.map((arg) => (arg.includes("{{PROMPT}}") ? arg.replace("{{PROMPT}}", () => prompt) : arg));
+    if (!template.some((arg) => arg.includes(PROMPT_PLACEHOLDER))) {
+      return { args: [...template], stdinPrompt: prompt };
+    }
+    const fitted = fitPromptToArgv(prompt);
+    // A function replacement keeps "$&" and "$$" in the prompt literal
+    return { args: template.map((arg) => arg.replaceAll(PROMPT_PLACEHOLDER, () => fitted)), stdinPrompt: null };
   }
 
   public async runAudit(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const args = this.replacePrompt(this.config.audit_args, prompt);
-    return this.executeArgs(args, { ...options, cwd: workdir, phase: "audit" });
+    return this.executeArgs(this.buildInvocation(this.config.audit_args, prompt), { ...options, cwd: workdir, phase: "audit" });
   }
 
   public async runTask(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const args = this.replacePrompt(this.config.exec_args, prompt);
-    return this.executeArgs(args, { ...options, cwd: workdir, phase: "execute" });
+    return this.executeArgs(this.buildInvocation(this.config.exec_args, prompt), { ...options, cwd: workdir, phase: "execute" });
   }
 
   public async runRepair(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const args = this.replacePrompt(this.config.exec_args, prompt);
-    return this.executeArgs(args, { ...options, cwd: workdir, phase: "repair" });
+    return this.executeArgs(this.buildInvocation(this.config.exec_args, prompt), { ...options, cwd: workdir, phase: "repair" });
   }
 
-  private async executeArgs(args: string[], options: AgentExecutionOptions): Promise<ExecutionResult> {
+  private async executeArgs(
+    invocation: { args: string[]; stdinPrompt: string | null },
+    options: AgentExecutionOptions
+  ): Promise<ExecutionResult> {
     const startTime = Date.now();
-    const finalArgs = [...args, ...(options.extraFlags ?? [])];
+    const finalArgs = [...invocation.args, ...(options.extraFlags ?? [])];
     let fullOutput = "";
     let fullStderr = "";
 
-    const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? 300, options.deadlineAt);
+    const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? 1800, options.deadlineAt);
     if (timeoutCheck.expired) {
       return buildDeadlineExpiredResult();
     }
 
+    let exitCode: number | null | undefined;
+    let errMessage: string | undefined;
     try {
       const subprocess = execa(this.config.binary, finalArgs, {
         cwd: options.cwd,
         timeout: timeoutCheck.timeoutMs,
         cleanup: true,
-        env: {
-          ...(process.env as Record<string, string>)
-        }
+        ...(invocation.stdinPrompt === null ? { stdin: "ignore" as const } : { input: invocation.stdinPrompt }),
+        env: { ...(process.env as Record<string, string>) }
       });
 
       subprocess.stdout?.on("data", (chunk: Buffer) => {
@@ -114,39 +138,31 @@ export class CustomAdapter implements AgentAdapter {
         fullOutput += text;
         options.onChunk?.(text);
       });
-
       subprocess.stderr?.on("data", (chunk: Buffer) => {
         const text = chunk.toString();
         fullStderr += text;
         options.onChunk?.(text);
       });
 
-      const { exitCode } = await subprocess;
-      const durationMs = Date.now() - startTime;
-      const combined = (fullOutput + "\n" + fullStderr).trim();
-
-      return finalizeAdapterExecution({
-        providerName: "Custom provider",
-        exitCode,
-        phase: options.phase,
-        output: combined,
-        stderr: fullStderr,
-        durationMs,
-        taskId: options.taskId
-      });
+      exitCode = (await subprocess).exitCode;
     } catch (err: any) {
-      const durationMs = Date.now() - startTime;
-      const combined = (fullOutput + "\n" + fullStderr).trim();
-      return finalizeAdapterExecution({
-        providerName: "Custom provider",
-        exitCode: err?.exitCode ?? 1,
-        phase: options.phase,
-        output: combined,
-        stderr: fullStderr,
-        errMessage: err?.message || String(err),
-        durationMs,
-        taskId: options.taskId
-      });
+      exitCode = err?.exitCode ?? 1;
+      errMessage = err?.timedOut
+        ? `Custom provider exceeded the ${formatTimeLimit(timeoutCheck.timeoutMs)} time limit`
+        : err?.shortMessage || err?.message || String(err);
     }
+
+    writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
+
+    return finalizeAdapterExecution({
+      providerName: "Custom provider",
+      exitCode,
+      phase: options.phase,
+      output: `${fullOutput}\n${fullStderr}`.trim(),
+      stderr: fullStderr,
+      errMessage,
+      durationMs: Date.now() - startTime,
+      taskId: options.taskId
+    });
   }
 }

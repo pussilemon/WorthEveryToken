@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execa } from "execa";
-import { QualityGatesRunner } from "../src/core/quality-gates.js";
+import { QualityGatesRunner, summarizeGateOutput } from "../src/core/quality-gates.js";
 import { GitManager } from "../src/git/git-manager.js";
 import type { AgentAdapter } from "../src/adapters/agent-adapter.js";
 import type { Task } from "../src/config/schema.js";
@@ -77,6 +77,65 @@ describe("QualityGatesRunner & Auto-Repair Loop", () => {
     const res = await runner.runAllGates(tmpRepo);
     expect(res.passed).toBe(false);
     expect(res.failedGate?.name).toBe("hang");
+    expect(res.errorOutput).toContain("did not finish within 1s");
+  });
+
+  it("reports the real error of a failing gate, not the script banner or colour codes", async () => {
+    const script =
+      "console.log('> app@1.0.0 test'); console.log('> node test.js'); console.log('');" +
+      "console.log('running 3 tests'); console.error('\\u001b[31mAssertionError: add is broken\\u001b[0m'); console.log(''); process.exit(3)";
+    const runner = new QualityGatesRunner([{ name: "test", cmd: `node -e "${script}"` }]);
+    const res = await runner.runAllGates(tmpRepo);
+    expect(res.passed).toBe(false);
+    expect(res.errorOutput).toContain("The command exited with code 3.");
+    expect(res.errorOutput).toContain("AssertionError: add is broken");
+    expect(res.errorOutput).not.toContain("\u001b[");
+    expect(summarizeGateOutput(res.errorOutput!)).toBe("The command exited with code 3. | running 3 tests | AssertionError: add is broken");
+    expect(summarizeGateOutput("a\n\n> banner\nb\nc\nd", 2)).toBe("c | d");
+    expect(summarizeGateOutput("x".repeat(500)).length).toBe(300);
+    expect(summarizeGateOutput("")).toBe("");
+
+    // A command that does not exist is a failure with a readable reason
+    const missing = await new QualityGatesRunner([{ name: "lint", cmd: "definitely-not-a-real-tool --check" }]).runAllGates(tmpRepo);
+    expect(missing.passed).toBe(false);
+    expect(missing.errorOutput).toContain("exited with code 127");
+    expect(missing.errorOutput).toContain("definitely-not-a-real-tool");
+  });
+
+  it("measures every gate on the untouched code and switches off the ones that already fail", async () => {
+    const runner = new QualityGatesRunner([
+      { name: "ok", cmd: 'node -e "process.exit(0)"' },
+      { name: "broken", cmd: "node -e \"console.error('legacy failure'); process.exit(1)\"" },
+      { name: "empty", cmd: "   " }
+    ]);
+    expect(runner.getActiveGates().map((g) => g.name)).toEqual(["ok", "broken"]);
+    expect(runner.describeGates()).toContain("- ok: `node -e");
+
+    const baseline = await runner.establishBaseline(tmpRepo);
+    expect(baseline.map((b) => [b.name, b.passed])).toEqual([
+      ["ok", true],
+      ["broken", false]
+    ]);
+    expect(baseline[1]!.note).toBe("already failing on the unmodified code: legacy failure");
+    expect(baseline[0]!.duration_ms).toBeGreaterThanOrEqual(0);
+    expect(runner.getActiveGates().map((g) => g.name)).toEqual(["ok"]);
+    expect((await runner.runAllGates(tmpRepo)).passed).toBe(true);
+
+    // A later wave of the same cycle re-applies the recorded baseline without running anything
+    const later = new QualityGatesRunner([
+      { name: "ok", cmd: 'node -e "process.exit(0)"' },
+      { name: "broken", cmd: "node -e \"console.error('legacy failure'); process.exit(1)\"" }
+    ]);
+    later.applyBaseline(baseline);
+    expect(later.getActiveGates().map((g) => g.name)).toEqual(["ok"]);
+
+    const none = new QualityGatesRunner([]);
+    expect(none.describeGates()).toContain("none configured");
+    expect((await none.runAllGates(tmpRepo)).passed).toBe(true);
+    expect(await none.establishBaseline(tmpRepo)).toEqual([]);
+
+    const slow = new QualityGatesRunner([{ name: "hang", cmd: "sleep 10" }], 1);
+    expect((await slow.establishBaseline(tmpRepo))[0]).toMatchObject({ passed: false, note: "timed out after 1s on the unmodified code" });
   });
 
   it("runs auto-repair loop until gates pass and bounds oversized git diffs", async () => {

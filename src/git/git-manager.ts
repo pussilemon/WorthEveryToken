@@ -9,29 +9,169 @@ export interface GitManagerOptions {
   baseBranch?: string;
   auditBranchPrefix?: string;
   worktreeDir?: string;
+  /** Pin the audit branch of the current cycle (stored in the backlog) instead of deriving it from today's date */
+  auditBranch?: string;
+}
+
+const DEPENDENCY_DIRS = ["node_modules", ".venv", "venv"];
+
+/**
+ * Unattended Git: no hook of the repository may run (they can prompt, install things or take
+ * minutes), no commit may wait for a GPG passphrase, and nothing may open an editor or ask for
+ * credentials.
+ */
+const UNATTENDED_GIT_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
+const UNATTENDED_GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_MERGE_AUTOEDIT: "no" };
+
+/** The audit branch is checked out by the user, so wet must not move it under their feet. */
+export class AuditBranchBusyError extends Error {
+  constructor(
+    public readonly branch: string,
+    public readonly worktree: string
+  ) {
+    super(`The audit branch '${branch}' is checked out in ${worktree}: switch that working tree to another branch to let wet continue`);
+    this.name = "AuditBranchBusyError";
+  }
 }
 
 export class GitManager {
   public readonly repoRoot: string;
   public readonly baseBranch: string;
-  public readonly auditBranch: string;
+  public auditBranch: string;
+  public readonly auditBranchPrefix: string;
+  private resolvedBaseRef: string | null = null;
   public readonly worktreeDir: string;
   public readonly auditHeadDir: string;
   public readonly auditWorktreePath: string;
   private integrationMutex: Promise<void> = Promise.resolve();
+  private identityArgs: string[] | null = null;
 
   constructor(options: GitManagerOptions = {}) {
     this.repoRoot = path.resolve(options.repoRoot ?? ".");
     this.baseBranch = options.baseBranch ?? "main";
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    this.auditBranch = `${options.auditBranchPrefix ?? "ai-weekend-audit"}-${dateStr}`;
+    this.auditBranchPrefix = options.auditBranchPrefix ?? "ai-weekend-audit";
+    this.auditBranch = options.auditBranch ?? `${this.auditBranchPrefix}-${dateStr}`;
     this.worktreeDir = path.resolve(this.repoRoot, options.worktreeDir ?? ".wet/worktrees");
     this.auditHeadDir = path.resolve(this.repoRoot, ".wet/audit-head");
     this.auditWorktreePath = path.resolve(this.repoRoot, ".wet/audit-worktree");
   }
 
   private async execGit(args: string[], cwd = this.repoRoot): Promise<{ stdout: string; stderr: string }> {
-    return execa("git", args, { cwd });
+    return execa("git", [...UNATTENDED_GIT_CONFIG, ...(this.identityArgs ?? []), ...args], {
+      cwd,
+      env: { ...process.env, ...UNATTENDED_GIT_ENV },
+      stdin: "ignore"
+    });
+  }
+
+  /** Commits need an author: fall back to a neutral identity when the user has none configured. */
+  private async ensureIdentity(): Promise<void> {
+    if (this.identityArgs !== null) return;
+    this.identityArgs = [];
+    try {
+      const { stdout } = await this.execGit(["config", "user.email"]);
+      if (stdout.trim().length > 0) return;
+    } catch {
+      // Not configured
+    }
+    this.identityArgs = ["-c", "user.name=WorthEveryToken", "-c", "user.email=wet@localhost"];
+  }
+
+  private samePath(a: string, b: string): boolean {
+    const real = (p: string): string => {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    return real(a) === real(b);
+  }
+
+  /** Worktrees of this repository: path and checked-out branch (null when detached). */
+  private async listWorktrees(): Promise<Array<{ path: string; branch: string | null }>> {
+    const { stdout } = await this.execGit(["worktree", "list", "--porcelain"]);
+    const entries: Array<{ path: string; branch: string | null }> = [];
+    for (const line of stdout.split("\n")) {
+      if (line.startsWith("worktree ")) {
+        entries.push({ path: line.slice("worktree ".length).trim(), branch: null });
+      } else if (line.startsWith("branch ") && entries.length > 0) {
+        entries[entries.length - 1]!.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+      }
+    }
+    return entries;
+  }
+
+  /** A cycle keeps one audit branch for all its waves, even when they span several days. */
+  public useAuditBranch(branch: string): void {
+    this.auditBranch = branch;
+  }
+
+  private async refExists(ref: string): Promise<boolean> {
+    try {
+      await this.execGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The commit the audit starts from: the configured base branch when it exists, otherwise the
+   * repository's default branch, otherwise whatever is checked out.
+   */
+  public async resolveBaseRef(): Promise<string> {
+    if (this.resolvedBaseRef) return this.resolvedBaseRef;
+    const candidates: string[] = [];
+    if (this.baseBranch && this.baseBranch !== "auto") candidates.push(this.baseBranch);
+    try {
+      const { stdout } = await this.execGit(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+      const remoteDefault = stdout.trim();
+      if (remoteDefault) candidates.push(remoteDefault.replace(/^origin\//, ""), remoteDefault);
+    } catch {
+      // No remote default branch recorded
+    }
+    candidates.push("main", "master");
+    for (const candidate of candidates) {
+      if (await this.refExists(candidate)) {
+        this.resolvedBaseRef = candidate;
+        return candidate;
+      }
+    }
+    this.resolvedBaseRef = "HEAD";
+    return "HEAD";
+  }
+
+  /**
+   * Newest earlier audit branch whose work was never merged and that already contains the current
+   * base: a new cycle can continue from it instead of rediscovering and redoing the same fixes.
+   * A branch that fell behind the base is left alone (its code is stale) and the audit starts fresh.
+   */
+  public async findStackableAuditBranch(): Promise<string | null> {
+    try {
+      const base = await this.resolveBaseRef();
+      const { stdout } = await this.execGit([
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)",
+        `refs/heads/${this.auditBranchPrefix}-*`
+      ]);
+      for (const branch of stdout.split("\n").map((b) => b.trim()).filter(Boolean)) {
+        if (branch === this.auditBranch) continue;
+        try {
+          const { stdout: ahead } = await this.execGit(["rev-list", "--count", `${base}..${branch}`]);
+          if (parseInt(ahead.trim(), 10) === 0) continue;
+          await this.execGit(["merge-base", "--is-ancestor", base, branch]);
+          return branch;
+        } catch {
+          // Diverged from the base or unreadable: not a candidate
+        }
+      }
+    } catch {
+      // No audit branches yet
+    }
+    return null;
   }
 
   public async checkPreflight(): Promise<void> {
@@ -39,18 +179,19 @@ export class GitManager {
     // We intentionally do NOT fail on dirty working trees because wet NEVER checks out
     // or switches branches in repoRoot.
     await this.execGit(["rev-parse", "--git-dir"]);
+    try {
+      await this.execGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    } catch {
+      throw new Error("The repository has no commits yet: nothing to audit");
+    }
   }
 
   public async createAuditWorktree(): Promise<string> {
     await this.removeAuditWorktree();
     fs.mkdirSync(path.dirname(this.auditWorktreePath), { recursive: true });
 
-    let baseRef = this.baseBranch;
-    try {
-      await this.execGit(["rev-parse", "--verify", baseRef]);
-    } catch {
-      baseRef = "HEAD";
-    }
+    // Later passes audit the audit branch itself, so fixes already applied are not reported again
+    const baseRef = (await this.refExists(this.auditBranch)) ? this.auditBranch : await this.resolveBaseRef();
 
     try {
       await this.execGit(["worktree", "add", "--detach", this.auditWorktreePath, baseRef]);
@@ -102,17 +243,23 @@ export class GitManager {
     // repoRoot is NEVER modified or reset.
   }
 
-  public async initAuditBranch(resume = false): Promise<string> {
+  public async initAuditBranch(resume = false, startPoint?: string): Promise<string> {
+    await this.ensureIdentity();
+    // Never move a branch the user is looking at
+    const busy = (await this.listWorktrees()).find(
+      (w) => w.branch === this.auditBranch && !this.samePath(w.path, this.auditHeadDir)
+    );
+    if (busy) {
+      throw new AuditBranchBusyError(this.auditBranch, busy.path);
+    }
+
     const { stdout: branches } = await this.execGit(["branch", "--list", this.auditBranch]);
     const branchExists = branches.trim().length > 0;
 
     if (!branchExists) {
-      logger.info({ branch: this.auditBranch, base: this.baseBranch }, "Creating new audit branch from base (Zero-Touch)");
-      try {
-        await this.execGit(["branch", this.auditBranch, this.baseBranch]);
-      } catch {
-        await this.execGit(["branch", this.auditBranch, "HEAD"]);
-      }
+      const baseRef = startPoint && (await this.refExists(startPoint)) ? startPoint : await this.resolveBaseRef();
+      logger.info({ branch: this.auditBranch, base: baseRef }, "Creating new audit branch from base (Zero-Touch)");
+      await this.execGit(["branch", this.auditBranch, baseRef]);
     } else if (!resume) {
       logger.info({ branch: this.auditBranch }, "Audit branch already exists. Using existing branch.");
     }
@@ -127,22 +274,45 @@ export class GitManager {
         await this.execGit(["worktree", "add", "--force", this.auditHeadDir, this.auditBranch]);
       }
     } else {
-      // Guard against stale branch in .wet/audit-head across UTC day rollovers
+      // The hidden integration worktree must sit on this cycle's audit branch, in a clean state
+      // (a crash can leave a half-applied cherry-pick behind).
       try {
+        await this.execGit(["cherry-pick", "--abort"], this.auditHeadDir).catch(() => {});
         const { stdout: headBranch } = await this.execGit(["rev-parse", "--abbrev-ref", "HEAD"], this.auditHeadDir);
         if (headBranch.trim() !== this.auditBranch) {
-          logger.info(
-            { from: headBranch.trim(), to: this.auditBranch },
-            "Switching .wet/audit-head to current audit branch"
-          );
-          await this.execGit(["checkout", this.auditBranch], this.auditHeadDir);
+          logger.info({ from: headBranch.trim(), to: this.auditBranch }, "Switching .wet/audit-head to current audit branch");
+          await this.execGit(["checkout", "--force", this.auditBranch], this.auditHeadDir);
         }
+        await this.execGit(["reset", "--hard", this.auditBranch], this.auditHeadDir);
       } catch {
-        // Ignore check error if worktree is in transitional state
+        // Unusable worktree: rebuild it from scratch
+        await this.execGit(["worktree", "remove", "--force", this.auditHeadDir]).catch(() => {});
+        fs.rmSync(this.auditHeadDir, { recursive: true, force: true });
+        await this.execGit(["worktree", "prune"]).catch(() => {});
+        await this.execGit(["worktree", "add", "--force", this.auditHeadDir, this.auditBranch]);
       }
     }
 
     return this.auditBranch;
+  }
+
+  /**
+   * Detaches wet from the audit branch between waves, so the user can check the branch out to
+   * review or test it. The branch itself is untouched.
+   */
+  public async releaseAuditHead(): Promise<void> {
+    if (!fs.existsSync(this.auditHeadDir)) return;
+    this.unlinkDependencyDirectories(this.auditHeadDir);
+    try {
+      await this.execGit(["worktree", "remove", "--force", this.auditHeadDir]);
+    } catch {
+      try {
+        fs.rmSync(this.auditHeadDir, { recursive: true, force: true });
+      } catch {
+        // Ignore
+      }
+    }
+    await this.execGit(["worktree", "prune"]).catch(() => {});
   }
 
   public async createWorktree(taskId: string): Promise<string> {
@@ -176,8 +346,7 @@ export class GitManager {
   }
 
   private linkDependencyDirectories(worktreePath: string): void {
-    const depDirs = ["node_modules", ".venv", "venv"];
-    for (const dep of depDirs) {
+    for (const dep of DEPENDENCY_DIRS) {
       const srcPath = path.join(this.repoRoot, dep);
       const destPath = path.join(worktreePath, dep);
 
@@ -193,8 +362,7 @@ export class GitManager {
   }
 
   private unlinkDependencyDirectories(worktreePath: string): void {
-    const depDirs = ["node_modules", ".venv", "venv"];
-    for (const dep of depDirs) {
+    for (const dep of DEPENDENCY_DIRS) {
       const destPath = path.join(worktreePath, dep);
       try {
         if (fs.existsSync(destPath)) {
@@ -209,26 +377,54 @@ export class GitManager {
     }
   }
 
-  public async commitTaskInWorktree(taskId: string, task: Task, worktreePath: string): Promise<string> {
-    const { stdout: status } = await this.execGit(["status", "--porcelain"], worktreePath);
-    const meaningfulChanges = status
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => {
-        if (l.length === 0) return false;
-        if (l.includes(".wet")) return false;
-        if (l.includes("node_modules") || l.includes(".venv") || l.includes("venv")) return false;
-        return true;
-      });
+  /**
+   * Pathspecs that keep wet's own artifacts out of commits and diffs. The dependency symlinks are
+   * listed explicitly: a `node_modules/` ignore rule matches directories only, not a symlink.
+   */
+  private excludePathspecs(worktreePath: string): string[] {
+    const specs = [":(exclude).wet"];
+    for (const dep of DEPENDENCY_DIRS) {
+      try {
+        if (fs.lstatSync(path.join(worktreePath, dep)).isSymbolicLink()) specs.push(`:(exclude)${dep}`);
+      } catch {
+        // Not present
+      }
+    }
+    return specs;
+  }
 
-    if (meaningfulChanges.length === 0) {
+  /** Files the agent changed in a worktree (tracked and new), repo-relative. */
+  public async listChangedFiles(worktreePath: string): Promise<string[]> {
+    // -z: NUL-separated entries with unquoted paths, whatever characters they contain
+    const { stdout } = await this.execGit(
+      ["status", "--porcelain", "-z", "-uall", "--", ".", ...this.excludePathspecs(worktreePath)],
+      worktreePath
+    );
+    const entries = stdout.split("\0");
+    const files: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.length < 4) continue;
+      files.push(entry.slice(3));
+      // Renames and copies are followed by the original path as a separate entry
+      if (/[RC]/.test(entry.slice(0, 2))) i++;
+    }
+    return files;
+  }
+
+  public async commitTaskInWorktree(taskId: string, task: Task, worktreePath: string): Promise<string> {
+    const changed = await this.listChangedFiles(worktreePath);
+    if (changed.length === 0) {
       throw new Error("No file changes produced by agent");
     }
 
-    await this.execGit(["add", "-A", ":!.wet"], worktreePath);
+    await this.execGit(["add", "-A", "--", ".", ...this.excludePathspecs(worktreePath)], worktreePath);
 
-    const message = `audit(${task.category}): ${task.title} [${taskId}]`;
-    await this.execGit(["commit", "-m", message], worktreePath);
+    await this.ensureIdentity();
+    const summary = task.digest?.summary && task.digest.summary !== "Completed without structured digest" ? task.digest.summary : "";
+    const body = [summary, task.description].filter((t) => t && t.trim().length > 0).join("\n\n");
+    const message = `audit(${task.category}): ${task.title.replace(/\s+/g, " ")} [${taskId}]`;
+    await this.execGit(["commit", "--no-verify", "-m", message, ...(body ? ["-m", body] : [])], worktreePath);
 
     const { stdout: sha } = await this.execGit(["rev-parse", "HEAD"], worktreePath);
     return sha.trim();
@@ -337,8 +533,9 @@ export class GitManager {
       const { stdout } = await this.execGit(["worktree", "list", "--porcelain"]);
       const lines = stdout.split("\n");
       for (const line of lines) {
-        if (line.startsWith("worktree ") && line.includes(".wet")) {
-          const wtPath = line.replace("worktree ", "").trim();
+        const wtPath = line.startsWith("worktree ") ? line.slice("worktree ".length).trim() : "";
+        // Only wet's own worktrees (inside this repository's .wet directory)
+        if (wtPath && this.isInsideWetDir(wtPath)) {
           this.unlinkDependencyDirectories(wtPath);
           try {
             await this.execGit(["worktree", "remove", "--force", wtPath]);
@@ -369,8 +566,24 @@ export class GitManager {
     }
   }
 
+  private isInsideWetDir(target: string): boolean {
+    const real = (p: string): string => {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    const wetDir = real(path.join(this.repoRoot, ".wet"));
+    const relative = path.relative(wetDir, real(target));
+    return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
+  }
+
   public async getDiff(worktreePath: string): Promise<string> {
-    const { stdout } = await this.execGit(["diff", "HEAD"], worktreePath);
+    const excludes = this.excludePathspecs(worktreePath);
+    // Intent-to-add makes brand new files show up in the diff as well
+    await this.execGit(["add", "-N", "--", ".", ...excludes], worktreePath).catch(() => {});
+    const { stdout } = await this.execGit(["diff", "HEAD", "--", ".", ...excludes], worktreePath);
     return stdout;
   }
 

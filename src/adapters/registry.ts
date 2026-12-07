@@ -25,6 +25,7 @@ export function getAdapter(
     }
     case "codex": {
       return new CodexAdapter({
+        binary: projectConfig?.codex?.binary,
         defaultModel: overrideModel
       });
     }
@@ -32,14 +33,13 @@ export function getAdapter(
       return new AgyAdapter({
         binary: projectConfig?.agy?.binary,
         usePty: projectConfig?.agy?.use_pty,
-        disableSlowMcp: projectConfig?.agy?.disable_slow_mcp,
         extraArgs: projectConfig?.agy?.extra_args,
-        wallClockTimeoutSec: projectConfig?.limits?.agy_wall_clock_timeout_sec ?? timeoutSec,
-        silenceWatchdogSec: projectConfig?.limits?.agy_silence_watchdog_sec ?? config?.execution?.silence_watchdog_sec
+        wallClockTimeoutSec: projectConfig?.limits?.task_timeout_sec ?? timeoutSec
       });
     }
     case "gemini": {
       return new GeminiAdapter({
+        binary: projectConfig?.gemini?.binary,
         defaultModel: overrideModel,
         timeoutSec
       });

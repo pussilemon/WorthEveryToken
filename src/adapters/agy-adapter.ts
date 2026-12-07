@@ -1,7 +1,5 @@
 import pty from "node-pty";
 import { execa, execaSync } from "execa";
-import fs from "node:fs";
-import path from "node:path";
 import {
   type AgentAdapter,
   type AgentExecutionOptions,
@@ -10,18 +8,54 @@ import {
   extractTextFromClaudeStream,
   resolveEffectiveTimeoutMs,
   buildDeadlineExpiredResult,
-  finalizeAdapterExecution
+  finalizeAdapterExecution,
+  fitPromptToArgv,
+  writeTranscript
 } from "./agent-adapter.js";
+import { buildSnapshot, parseAgyUsageJson } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
 
 export interface AgyAdapterConfig {
   binary?: string;
   usePty?: boolean;
-  disableSlowMcp?: boolean;
   extraArgs?: string[];
   wallClockTimeoutSec?: number;
-  silenceWatchdogSec?: number;
+}
+
+/**
+ * Turns the model asked for into one the CLI knows. Quota groups are named after a model family
+ * ("gemini", "claude"): a family is resolved to its best listed model. Returns null when the CLI
+ * should use its own default.
+ */
+export function resolveAgyModel(models: string[], requested?: string | null): string | null {
+  if (!requested || requested === "auto") return null;
+  if (models.length === 0 || models.includes(requested)) return requested;
+  const family = models.filter((m) => m.toLowerCase().includes(requested.toLowerCase()));
+  return family.length > 0 ? selectTopAgyModel(family) : requested;
+}
+
+/** Reads the `status` / error fields of the JSON envelope printed by `agy -p --output-format json`. */
+export function parseAgyEnvelope(rawOutput: string): { status: string | null; error: string | null } {
+  const clean = rawOutput.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
+  const start = clean.indexOf("{");
+  const end = clean.lastIndexOf("}");
+  if (start === -1 || end <= start) return { status: null, error: null };
+  for (const candidate of [clean.slice(start, end + 1), clean.slice(start, end + 1).replace(/\n/g, "")]) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object") {
+        const status = typeof parsed.status === "string" ? parsed.status : null;
+        const rawError = parsed.error ?? parsed.error_message ?? parsed.message;
+        const error =
+          typeof rawError === "string" ? rawError : rawError && typeof rawError.message === "string" ? rawError.message : null;
+        return { status, error };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return { status: null, error: null };
 }
 
 export function parseAgyModelsOutput(rawOutput: string): string[] {
@@ -174,34 +208,24 @@ export class AgyAdapter implements AgentAdapter {
   public readonly provider = "agy" as const;
   private readonly binary: string;
   private readonly usePty: boolean;
-  private readonly disableSlowMcp: boolean;
   private readonly extraArgs: string[];
   private readonly wallClockTimeoutSec: number;
-  private readonly silenceWatchdogSec: number;
 
   constructor(config: AgyAdapterConfig = {}) {
     this.binary = config.binary ?? "agy";
-    this.usePty = config.usePty ?? true;
-    this.disableSlowMcp = config.disableSlowMcp ?? true;
-    this.extraArgs = config.extraArgs ?? ["--output-format", "json"];
-    this.wallClockTimeoutSec = config.wallClockTimeoutSec ?? 180;
-    const isBufferedJson = this.extraArgs.includes("json");
-    const requestedSilence = config.silenceWatchdogSec;
-    // In buffered --output-format json mode, agy emits zero bytes until turn completion;
-    // preserve tight thresholds (< 30s, e.g. unit tests) while preventing false kills at default 60s/90s.
-    this.silenceWatchdogSec =
-      requestedSilence !== undefined
-        ? isBufferedJson && requestedSilence >= 30
-          ? Math.max(requestedSilence, this.wallClockTimeoutSec)
-          : requestedSilence
-        : isBufferedJson
-          ? this.wallClockTimeoutSec
-          : 90;
+    this.usePty = config.usePty ?? false;
+    // The JSON envelope is how wet reads the final answer, so the output format is not negotiable
+    this.extraArgs = (config.extraArgs ?? []).filter(
+      (arg, i, all) => arg !== "--output-format" && all[i - 1] !== "--output-format"
+    );
+    // `--output-format json` prints nothing until the turn ends, so the only meaningful watchdog
+    // is the wall clock.
+    this.wallClockTimeoutSec = config.wallClockTimeoutSec ?? 1800;
   }
 
   public async checkInstalled(): Promise<{ available: boolean; version?: string; binaryPath?: string }> {
     try {
-      const { stdout } = await execa(this.binary, ["--version"]);
+      const { stdout } = await execa(this.binary, ["--version"], { timeout: 15_000 });
       return { available: true, version: stdout.trim(), binaryPath: this.binary };
     } catch {
       return { available: false };
@@ -223,7 +247,7 @@ export class AgyAdapter implements AgentAdapter {
       resolvedModel = selectTopAgyModel(cachedModels, override);
     } else {
       try {
-        const { stdout } = execaSync(this.binary, ["models"], { timeout: 4000 });
+        const { stdout } = execaSync(this.binary, ["models"], { timeout: 15_000 });
         const models = parseAgyModelsOutput(stdout);
         if (models.length > 0) {
           cachedModels = models;
@@ -231,282 +255,211 @@ export class AgyAdapter implements AgentAdapter {
           resolvedModel = selectTopAgyModel(models, override);
         }
       } catch {
-        // Fallback to null
+        // Fall back to the CLI's own default model
       }
     }
 
     const model = resolvedModel ?? "auto";
     const effort = config.reasoning_effort ?? "max";
-    const extraFlags: string[] = ["--effort", effort];
-    return { model, effort, extraFlags };
+    return { model, effort, extraFlags: ["--effort", effort] };
   }
 
+  /** `agy usage --json` reports every quota group with its weekly and 5-hour buckets (no tokens used). */
   public async probeUsage(): Promise<UsageSnapshot> {
-    const startTime = Date.now();
-    // agy 1.5.17 does not support 'status' or native usage inspection commands.
-    // Instantaneous, non-failing fallback snapshot:
-    return {
-      provider: "agy",
-      probedAt: new Date(startTime),
-      source: "fallback_manual",
-      buckets: [],
-      weeklyUsedPct: null,
-      weeklyResetAt: null,
-      window5hUsedPct: null,
-      window5hResetAt: null,
-      rawSnippet: ""
-    };
+    const startedAt = new Date();
+    try {
+      const { stdout, stderr, exitCode } = await execa(this.binary, ["usage", "--json"], {
+        timeout: 45_000,
+        stdin: "ignore",
+        reject: false
+      });
+      const buckets = parseAgyUsageJson(stdout);
+      if (buckets.length > 0) {
+        return buildSnapshot("agy", "cli_probe", buckets, { probedAt: startedAt, rawSnippet: stdout.slice(0, 300) });
+      }
+      return buildSnapshot("agy", "fallback_manual", [], {
+        probedAt: startedAt,
+        rawSnippet: stdout.slice(0, 300),
+        note:
+          exitCode === 0
+            ? "agy usage returned no quota buckets"
+            : `agy usage failed (exit ${exitCode}): ${(stderr || stdout).slice(0, 200)}. Requires agy >= 1.5.25 and a signed-in account.`
+      });
+    } catch (err: any) {
+      logger.debug({ err }, "agy usage probe failed");
+      return buildSnapshot("agy", "fallback_manual", [], {
+        probedAt: startedAt,
+        note: err?.shortMessage ?? err?.message ?? String(err)
+      });
+    }
   }
 
-  public async runAudit(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const extraFlags = [...(options.extraFlags ?? [])];
-    if (!extraFlags.includes("--mode")) {
-      extraFlags.push("--mode", "plan");
-    }
-    // Filter out --dangerously-skip-permissions and --mode accept-edits if present
-    const filteredFlags: string[] = [];
-    for (let i = 0; i < extraFlags.length; i++) {
-      const f = extraFlags[i]!;
+  private withMode(flags: string[] | undefined, mode: "plan" | "accept-edits", skipPermissions: boolean): string[] {
+    const out: string[] = [];
+    const input = flags ?? [];
+    for (let i = 0; i < input.length; i++) {
+      const f = input[i]!;
       if (f === "--dangerously-skip-permissions") continue;
-      if (f === "--mode" && extraFlags[i + 1] === "accept-edits") {
-        filteredFlags.push("--mode", "plan");
+      if (f === "--mode") {
         i++;
         continue;
       }
-      filteredFlags.push(f);
+      out.push(f);
     }
+    out.push("--mode", mode);
+    if (skipPermissions) out.push("--dangerously-skip-permissions");
+    return out;
+  }
 
+  public async runAudit(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
+    // Plan mode is agy's read-only mode: the audit must never be able to write
     return this.execute(prompt, {
       ...options,
-      extraFlags: filteredFlags,
+      extraFlags: this.withMode(options.extraFlags, "plan", false),
       cwd: workdir,
       phase: "audit"
     });
   }
 
   public async runTask(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const extraFlags = [...(options.extraFlags ?? [])];
-    if (!extraFlags.includes("--mode")) {
-      extraFlags.push("--mode", "accept-edits");
-    }
-    if (!extraFlags.includes("--dangerously-skip-permissions")) {
-      extraFlags.push("--dangerously-skip-permissions");
-    }
     return this.execute(prompt, {
       ...options,
-      extraFlags,
+      extraFlags: this.withMode(options.extraFlags, "accept-edits", true),
       cwd: workdir,
       phase: "execute"
     });
   }
 
   public async runRepair(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
-    const extraFlags = [...(options.extraFlags ?? [])];
-    if (!extraFlags.includes("--mode")) {
-      extraFlags.push("--mode", "accept-edits");
-    }
-    if (!extraFlags.includes("--dangerously-skip-permissions")) {
-      extraFlags.push("--dangerously-skip-permissions");
-    }
     return this.execute(prompt, {
       ...options,
-      extraFlags,
+      extraFlags: this.withMode(options.extraFlags, "accept-edits", true),
       cwd: workdir,
       phase: "repair"
     });
   }
 
-  public async execute(prompt: string, options: AgentExecutionOptions): Promise<ExecutionResult> {
-    const startTime = Date.now();
-    const args = ["-p", prompt, ...this.extraArgs, ...(options.extraFlags ?? [])];
-    if (options.model && options.model !== "auto") {
-      args.push("--model", options.model);
+  public buildArgs(prompt: string, options: AgentExecutionOptions, wallClockSec: number): string[] {
+    const args = ["-p", fitPromptToArgv(prompt), "--output-format", "json", ...this.extraArgs, ...(options.extraFlags ?? [])];
+    const model = resolveAgyModel(cachedModels ?? [], options.model);
+    if (model) {
+      args.push("--model", model);
     }
     if (!args.includes("--effort")) {
       args.push("--effort", "max");
     }
-    const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
-      TERM: "xterm-256color"
-    };
-
-    if (this.disableSlowMcp) {
-      env.DISABLE_SLOW_MCP = "1";
-      env.AGY_HEADLESS = "1";
+    if (!args.includes("--print-timeout")) {
+      args.push("--print-timeout", `${wallClockSec}s`);
     }
+    return args;
+  }
 
-    const timeoutCheck = resolveEffectiveTimeoutMs(
-      options.timeoutSec ?? this.wallClockTimeoutSec,
-      options.deadlineAt
-    );
+  public async execute(prompt: string, options: AgentExecutionOptions): Promise<ExecutionResult> {
+    const startTime = Date.now();
+    const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? this.wallClockTimeoutSec, options.deadlineAt);
     if (timeoutCheck.expired) {
       return buildDeadlineExpiredResult();
     }
     const wallClockSec = Math.max(1, Math.floor(timeoutCheck.timeoutMs / 1000));
-    const silenceSec = this.silenceWatchdogSec;
+    if (options.model && options.model !== "auto" && !cachedModels) {
+      // Needed to tell a model id from a model family
+      await discoverAgyModels(this.binary);
+    }
+    const args = this.buildArgs(prompt, options, wallClockSec);
+    const env: Record<string, string> = { ...(process.env as Record<string, string>), TERM: "xterm-256color" };
 
-    let rawFullOutput = "";
-    let killedByWatchdog = false;
-    let killedByWallClock = false;
+    const finish = (rawOutput: string, stderr: string, exitCode: number | null | undefined, errMessage?: string) => {
+      writeTranscript(options.logFile, `${rawOutput}\n--- stderr ---\n${stderr}`);
+      const envelope = parseAgyEnvelope(rawOutput);
+      const envelopeFailed = envelope.status !== null && envelope.status.toUpperCase() !== "SUCCESS";
+      const envelopeError = envelopeFailed
+        ? `agy reported status ${envelope.status}${envelope.error ? `: ${envelope.error}` : ""}`
+        : undefined;
+      return finalizeAdapterExecution({
+        providerName: "Agy",
+        exitCode: envelopeFailed && (exitCode ?? 0) === 0 ? 1 : exitCode,
+        phase: options.phase,
+        output: normalizeAgyOutput(rawOutput),
+        stderr,
+        errMessage: errMessage ?? envelopeError,
+        durationMs: Date.now() - startTime,
+        taskId: options.taskId,
+        providerReportedSuccess: errMessage === undefined && envelope.status?.toUpperCase() === "SUCCESS"
+      });
+    };
 
     if (this.usePty) {
-      return new Promise<ExecutionResult>((resolve) => {
-        let ptyProcess: pty.IPty | null = null;
-        let silenceTimer: NodeJS.Timeout | null = null;
-        let wallClockTimer: NodeJS.Timeout | null = null;
-
-        const cleanupTimers = () => {
-          if (silenceTimer) clearTimeout(silenceTimer);
-          if (wallClockTimer) clearTimeout(wallClockTimer);
-        };
-
-        const resetSilenceWatchdog = () => {
-          if (silenceTimer) clearTimeout(silenceTimer);
-          silenceTimer = setTimeout(() => {
-            killedByWatchdog = true;
-            logger.warn({ silenceSec }, "Agy silence watchdog expired, terminating process (issue #318)");
-            try {
-              ptyProcess?.kill("SIGKILL");
-            } catch {
-              // Ignore
-            }
-          }, silenceSec * 1000);
-        };
-
-        wallClockTimer = setTimeout(() => {
-          killedByWallClock = true;
-          logger.warn({ wallClockSec }, "Agy wall-clock timeout expired, terminating process");
-          try {
-            ptyProcess?.kill("SIGKILL");
-          } catch {
-            // Ignore
-          }
-        }, wallClockSec * 1000);
-
-        try {
-          ptyProcess = pty.spawn(this.binary, args, {
-            name: "xterm-color",
-            cols: 120,
-            rows: 40,
-            cwd: options.cwd,
-            env
-          });
-
-          resetSilenceWatchdog();
-
-          ptyProcess.onData((data: string) => {
-            rawFullOutput += data;
-            options.onChunk?.(data);
-            resetSilenceWatchdog();
-          });
-
-          ptyProcess.onExit(({ exitCode }) => {
-            cleanupTimers();
-            const durationMs = Date.now() - startTime;
-            const normalized = normalizeAgyOutput(rawFullOutput);
-
-            if (killedByWatchdog) {
-              return resolve({
-                exitCode: 124,
-                status: "FAILED",
-                digest: null,
-                output: normalized,
-                error: `Agy process terminated by silence watchdog after ${silenceSec}s with no output`,
-                metrics: { durationMs }
-              });
-            }
-
-            if (killedByWallClock) {
-              return resolve({
-                exitCode: 124,
-                status: "FAILED",
-                digest: null,
-                output: normalized,
-                error: `Agy process exceeded wall-clock timeout of ${wallClockSec}s`,
-                metrics: { durationMs }
-              });
-            }
-
-            return resolve(
-              finalizeAdapterExecution({
-                providerName: "Agy",
-                exitCode,
-                phase: options.phase,
-                output: normalized,
-                durationMs,
-                taskId: options.taskId
-              })
-            );
-          });
-        } catch (err: any) {
-          cleanupTimers();
-          resolve({
-            exitCode: 1,
-            status: "FAILED",
-            digest: null,
-            output: rawFullOutput,
-            error: err?.message || String(err),
-            metrics: { durationMs: Date.now() - startTime }
-          });
-        }
-      });
+      return this.executeWithPty(args, env, options, wallClockSec, finish);
     }
 
-    // Standard non-PTY fallback
+    let stdout = "";
+    let stderr = "";
     try {
       const subprocess = execa(this.binary, args, {
         cwd: options.cwd,
         env,
-        timeout: timeoutCheck.timeoutMs
+        stdin: "ignore",
+        cleanup: true,
+        // Give agy's own --print-timeout a chance to end the turn cleanly first
+        timeout: timeoutCheck.timeoutMs + Math.min(15_000, Math.round(timeoutCheck.timeoutMs * 0.1))
       });
-
       subprocess.stdout?.on("data", (chunk: Buffer) => {
         const text = chunk.toString();
-        rawFullOutput += text;
+        stdout += text;
         options.onChunk?.(text);
       });
-
       subprocess.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        rawFullOutput += text;
-        options.onChunk?.(text);
+        stderr += chunk.toString();
       });
-
       const { exitCode } = await subprocess;
-      const durationMs = Date.now() - startTime;
-      const normalized = normalizeAgyOutput(rawFullOutput);
-
-      return finalizeAdapterExecution({
-        providerName: "Agy",
-        exitCode,
-        phase: options.phase,
-        output: normalized,
-        durationMs,
-        taskId: options.taskId
-      });
+      return finish(stdout, stderr, exitCode);
     } catch (err: any) {
-      const durationMs = Date.now() - startTime;
-      const normalized = normalizeAgyOutput(rawFullOutput);
-      return finalizeAdapterExecution({
-        providerName: "Agy",
-        exitCode: err?.exitCode ?? 1,
-        phase: options.phase,
-        output: normalized,
-        errMessage: err?.message || String(err),
-        durationMs,
-        taskId: options.taskId
-      });
+      const message = err?.timedOut
+        ? `Agy process exceeded wall-clock timeout of ${wallClockSec}s`
+        : err?.shortMessage || err?.message || String(err);
+      return finish(stdout, stderr, err?.exitCode ?? 1, message);
     }
   }
 
-  public saveAgyLog(taskId: string, logsDir = ".wet/logs", rawOutput: string): void {
-    try {
-      fs.mkdirSync(logsDir, { recursive: true });
-      const logFile = path.join(logsDir, `agy-task-${taskId}.log`);
-      fs.writeFileSync(logFile, rawOutput, "utf-8");
-      logger.debug({ logFile }, "Saved raw Agy task execution log");
-    } catch (err) {
-      logger.warn({ err, taskId }, "Failed to persist Agy log file");
-    }
+  private executeWithPty(
+    args: string[],
+    env: Record<string, string>,
+    options: AgentExecutionOptions,
+    wallClockSec: number,
+    finish: (raw: string, stderr: string, exitCode: number | null | undefined, errMessage?: string) => ExecutionResult
+  ): Promise<ExecutionResult> {
+    return new Promise<ExecutionResult>((resolve) => {
+      let raw = "";
+      let timedOut = false;
+      let ptyProcess: pty.IPty | null = null;
+
+      const wallClockTimer = setTimeout(() => {
+        timedOut = true;
+        logger.warn({ wallClockSec }, "Terminating agy process: wall-clock timeout");
+        try {
+          ptyProcess?.kill("SIGKILL");
+        } catch {
+          // Already gone
+        }
+      }, wallClockSec * 1000);
+
+      try {
+        ptyProcess = pty.spawn(this.binary, args, { name: "xterm-color", cols: 200, rows: 50, cwd: options.cwd, env });
+        ptyProcess.onData((data: string) => {
+          raw += data;
+          options.onChunk?.(data);
+        });
+        ptyProcess.onExit(({ exitCode }) => {
+          clearTimeout(wallClockTimer);
+          const message = timedOut ? `Agy process exceeded wall-clock timeout of ${wallClockSec}s` : undefined;
+          const result = finish(raw, "", timedOut ? 124 : exitCode, message);
+          // A killed process never completed its turn, whatever partial text it printed
+          resolve(timedOut ? { ...result, exitCode: 124, status: "FAILED", digest: null, error: message } : result);
+        });
+      } catch (err: any) {
+        clearTimeout(wallClockTimer);
+        resolve(finish(raw, "", 1, err?.message || String(err)));
+      }
+    });
   }
 }

@@ -4,11 +4,14 @@ import {
   type AgentExecutionOptions,
   type ExecutionResult,
   type UsageSnapshot,
-  parseUsageText,
   resolveEffectiveTimeoutMs,
   buildDeadlineExpiredResult,
-  finalizeAdapterExecution
+  finalizeAdapterExecution,
+  fitPromptToArgv,
+  writeTranscript,
+  formatTimeLimit
 } from "./agent-adapter.js";
+import { buildSnapshot } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 
 export interface GeminiAdapterConfig {
@@ -36,18 +39,19 @@ export function unwrapGeminiOutput(rawStdout: string): string {
 export class GeminiAdapter implements AgentAdapter {
   public readonly provider = "gemini" as const;
   private readonly binary: string;
-  private readonly defaultModel: string;
+  private readonly defaultModel: string | null;
   private readonly timeoutSec: number;
 
   constructor(config: GeminiAdapterConfig = {}) {
     this.binary = config.binary ?? "gemini";
-    this.defaultModel = config.defaultModel ?? "gemini-2.5-pro";
-    this.timeoutSec = config.timeoutSec ?? 300;
+    // No hardcoded model: without an override the CLI picks its current default
+    this.defaultModel = config.defaultModel ?? null;
+    this.timeoutSec = config.timeoutSec ?? 1800;
   }
 
   public async checkInstalled(): Promise<{ available: boolean; version?: string; binaryPath?: string }> {
     try {
-      const { stdout } = await execa(this.binary, ["--version"]);
+      const { stdout } = await execa(this.binary, ["--version"], { timeout: 20_000, stdin: "ignore" });
       return { available: true, version: stdout.trim(), binaryPath: this.binary };
     } catch {
       return { available: false };
@@ -55,32 +59,21 @@ export class GeminiAdapter implements AgentAdapter {
   }
 
   public getTopModelProfile(config: WetGlobalConfig): { model: string; effort?: string; extraFlags: string[] } {
-    const model = config.model_override && config.model_override !== "auto" ? config.model_override : this.defaultModel;
+    const model =
+      config.model_override && config.model_override !== "auto" ? config.model_override : (this.defaultModel ?? "auto");
     const effort = config.reasoning_effort ?? "max";
     return { model, effort, extraFlags: [] };
   }
 
+  /**
+   * Gemini CLI exposes its quota only inside the interactive `/stats` screen. Anything typed after
+   * `gemini` in headless mode is sent to the model as a prompt, so there is nothing safe to run here:
+   * wet relies on the reset schedule confirmed by the user and on rate limits observed while working.
+   */
   public async probeUsage(): Promise<UsageSnapshot> {
-    const startTime = Date.now();
-    let snippet = "";
-    try {
-      const { stdout } = await execa(this.binary, ["status"], { timeout: 8000 });
-      snippet = stdout;
-    } catch {
-      // Fallback
-    }
-    const parsed = parseUsageText(snippet);
-    return {
-      provider: "gemini",
-      probedAt: new Date(startTime),
-      source: parsed.weeklyUsedPct !== null ? "cli_probe" : "fallback_manual",
-      buckets: parsed.buckets,
-      weeklyUsedPct: parsed.weeklyUsedPct,
-      weeklyResetAt: parsed.weeklyResetAt,
-      window5hUsedPct: parsed.window5hUsedPct,
-      window5hResetAt: parsed.window5hResetAt,
-      rawSnippet: snippet.slice(0, 300)
-    };
+    return buildSnapshot("gemini", "fallback_manual", [], {
+      note: "Gemini CLI has no headless usage command: confirm the reset schedule in Settings"
+    });
   }
 
   public async runAudit(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
@@ -110,21 +103,17 @@ export class GeminiAdapter implements AgentAdapter {
   public async execute(prompt: string, options: AgentExecutionOptions): Promise<ExecutionResult> {
     const startTime = Date.now();
     const extraFlags = options.extraFlags ?? [];
-    const args: string[] = ["-p", prompt];
-    if (!extraFlags.includes("--output-format")) {
+    const args: string[] = ["-p", fitPromptToArgv(prompt), "--skip-trust"];
+    if (!extraFlags.includes("--output-format") && !extraFlags.includes("-o")) {
       args.push("--output-format", "json");
     }
     const phase = options.phase ?? "execute";
-    if (
-      (phase === "execute" || phase === "repair") &&
-      !extraFlags.includes("-y") &&
-      !extraFlags.includes("--yolo") &&
-      !extraFlags.includes("--approval-mode")
-    ) {
-      args.push("-y");
+    if (!extraFlags.includes("-y") && !extraFlags.includes("--yolo") && !extraFlags.includes("--approval-mode")) {
+      // "plan" is Gemini's read-only mode (Phase 1); "yolo" auto-approves edits inside the worktree
+      args.push("--approval-mode", phase === "audit" ? "plan" : "yolo");
     }
     args.push(...extraFlags);
-    if (options.model) {
+    if (options.model && options.model !== "auto") {
       args.push("-m", options.model);
     }
 
@@ -141,6 +130,7 @@ export class GeminiAdapter implements AgentAdapter {
         cwd: options.cwd,
         timeout: timeoutCheck.timeoutMs,
         cleanup: true,
+        stdin: "ignore",
         env: {
           ...(process.env as Record<string, string>)
         }
@@ -161,6 +151,7 @@ export class GeminiAdapter implements AgentAdapter {
       const { exitCode } = await subprocess;
       const durationMs = Date.now() - startTime;
       const unwrapped = unwrapGeminiOutput(fullOutput);
+      writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
 
       return finalizeAdapterExecution({
         providerName: "Gemini CLI",
@@ -174,13 +165,16 @@ export class GeminiAdapter implements AgentAdapter {
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
       const unwrapped = unwrapGeminiOutput(fullOutput);
+      writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
       return finalizeAdapterExecution({
         providerName: "Gemini CLI",
         exitCode: err?.exitCode ?? 1,
         phase,
         output: unwrapped,
         stderr: fullStderr,
-        errMessage: err?.message || String(err),
+        errMessage: err?.timedOut
+          ? `Gemini CLI exceeded the ${formatTimeLimit(timeoutCheck.timeoutMs)} time limit`
+          : err?.shortMessage || err?.message || String(err),
         durationMs,
         taskId: options.taskId
       });

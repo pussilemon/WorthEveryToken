@@ -36,29 +36,29 @@ export function loadConfig(configPathOrDir = "wet.config.yaml"): WetConfig {
     return defaultConfig;
   }
 
+  let parsed: any;
   try {
-    const raw = fs.readFileSync(configFile, "utf-8");
-    const parsed = yaml.parse(raw);
-    const config = ConfigSchema.parse(parsed ?? {});
-    if (!path.isAbsolute(config.project.root)) {
-      config.project.root = path.resolve(targetRoot, config.project.root);
-    }
-    const hasExplicitCommands = Array.isArray(parsed?.quality_gates?.commands);
-    if (!hasExplicitCommands && config.quality_gates.auto_detect) {
-      const detected = autoDetectQualityGates(config.project.root);
-      if (detected.length > 0) {
-        config.quality_gates.commands = detected;
-      }
-    }
-    return config;
-  } catch {
-    const defaultConfig = ConfigSchema.parse({});
-    defaultConfig.project.root = targetRoot;
-    if (defaultConfig.quality_gates.auto_detect) {
-      defaultConfig.quality_gates.commands = autoDetectQualityGates(targetRoot);
-    }
-    return defaultConfig;
+    parsed = yaml.parse(fs.readFileSync(configFile, "utf-8"));
+  } catch (err: any) {
+    throw new Error(`Cannot read ${configFile}: ${err?.message ?? String(err)}`);
   }
+  // An invalid project config is an error, not a reason to run with defaults nobody asked for
+  const result = ConfigSchema.safeParse(parsed ?? {});
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(
+      `Invalid ${configFile}: ${issue ? `${issue.path.join(".") || "(root)"}: ${issue.message}` : "unknown error"}`
+    );
+  }
+  const config = result.data;
+  if (!path.isAbsolute(config.project.root)) {
+    config.project.root = path.resolve(targetRoot, config.project.root);
+  }
+  const hasExplicitCommands = Array.isArray(parsed?.quality_gates?.commands) && parsed.quality_gates.commands.length > 0;
+  if (!hasExplicitCommands && config.quality_gates.auto_detect) {
+    config.quality_gates.commands = autoDetectQualityGates(config.project.root);
+  }
+  return config;
 }
 
 export function autoDetectQualityGates(projectRoot: string): QualityGateCommand[] {
@@ -76,13 +76,18 @@ export function autoDetectQualityGates(projectRoot: string): QualityGateCommand[
           ? "yarn"
           : "npm";
 
+      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+
       if (scripts.typecheck) {
         gates.push({ name: "typecheck", cmd: `${pm} run typecheck` });
+      } else if (deps.typescript && fs.existsSync(path.join(projectRoot, "tsconfig.json"))) {
+        gates.push({ name: "typecheck", cmd: "npx --no-install tsc --noEmit" });
       }
       if (scripts.lint) {
         gates.push({ name: "lint", cmd: `${pm} run lint` });
       }
-      if (scripts.test) {
+      // `npm init` leaves a placeholder test script that always fails
+      if (typeof scripts.test === "string" && !/no test specified/i.test(scripts.test)) {
         gates.push({ name: "test", cmd: `${pm} test` });
       }
     } catch {
@@ -121,19 +126,8 @@ export function autoDetectQualityGates(projectRoot: string): QualityGateCommand[
     gates.push({ name: "test", cmd: "cargo test" });
   }
 
-  if (gates.length === 0) {
-    const pm = fs.existsSync(path.join(projectRoot, "pnpm-lock.yaml"))
-      ? "pnpm"
-      : fs.existsSync(path.join(projectRoot, "yarn.lock"))
-        ? "yarn"
-        : "npm";
-    gates.push(
-      { name: "typecheck", cmd: `${pm} run typecheck` },
-      { name: "lint", cmd: `${pm} run lint` },
-      { name: "test", cmd: `${pm} test` }
-    );
-  }
-
+  // No recognised toolchain: no gates. Inventing commands that cannot exist would only make every
+  // task fail; the baseline check at the start of a wave also drops gates that fail on untouched code.
   return gates;
 }
 
@@ -159,6 +153,33 @@ export function compilePrompt(templatePath: string, variables: Record<string, st
 
 export function saveBacklog(backlogPath: string, backlog: Backlog): void {
   writeFileAtomic(backlogPath, JSON.stringify(backlog, null, 2));
+}
+
+/**
+ * Moves an unreadable backlog out of the way instead of overwriting it, so nothing is lost.
+ * Returns the new location (or null when there was nothing to move).
+ */
+export function quarantineBacklog(backlogPath: string): string | null {
+  if (!fs.existsSync(backlogPath)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const target = path.join(path.dirname(backlogPath), `tasks-invalid-${stamp}.json`);
+  try {
+    fs.renameSync(backlogPath, target);
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+/** Archives the backlog of a finished cycle so the next cycle starts with a fresh audit. */
+export function archiveBacklog(repoRoot: string): string | null {
+  const wetDir = getWetDir(repoRoot);
+  const tasksPath = path.join(wetDir, "tasks.json");
+  if (!fs.existsSync(tasksPath)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const archivePath = path.join(wetDir, `tasks-completed-${stamp}.json`);
+  fs.renameSync(tasksPath, archivePath);
+  return archivePath;
 }
 
 export function loadBacklog(backlogPath: string): Backlog | null {

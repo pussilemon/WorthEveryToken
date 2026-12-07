@@ -1,208 +1,272 @@
 # WorthEveryToken (`wet`)
 
-Autonomous, single-provider codebase auditor, test expander, and rolling-wave token burner.
+Turns the AI subscription quota you would lose at the next reset into reviewed work on your repository.
 
-WorthEveryToken systematically burns unused AI subscription quotas (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or Custom CLI) before weekly or daily resets, channeling excess capacity into high-impact code reliability improvements, test expansion, and automated refactoring with 100% Zero-Touch Git isolation.
-
----
-
-## How It Works
-
-WorthEveryToken operates as a fully autonomous background daemon designed to maximize the value of your AI developer subscriptions without ever risking overage, bleed into the next billing cycle, or interference with active development.
-
-### 1. Universal Quota Topology
-Unlike rigid single-window tools, `wet` understands how modern AI subscription models work:
-- **`MULTI_BUCKET_CASCADE`**: Handles accounts with both rolling sub-windows (e.g. 5-hour rolling) and primary macro quotas (e.g. weekly 168h limit), as well as separate model tier limits (e.g. Claude Opus vs. Sonnet, or OpenAI o3 vs. GPT-4o). Automatically cascades from top-tier models down to secondary models when the primary tier exhausts.
-- **`SINGLE_CYCLE_CAP`**: For providers offering fixed daily (24h) or weekly (168h) quotas without rolling sub-windows.
-- **`ROLLING_ONLY`**: For providers constrained exclusively by rolling windows (e.g. 3h or 5h).
-- **`FAIL_CLOSED_UNKNOWN_RESET` (Fail-Closed Safety)**: If quota reset timestamps cannot be detected or verified with certainty, `wet` safely refuses to burn tokens rather than risking bleed into a new cycle.
-
-### 2. Autonomous Wave Planner & EMA Calibration
-`wet` automatically calculates the optimal moment to start burning tokens before your quota resets:
-- **Dynamic Wave Sizing**: Computes exactly how many 5-hour sub-windows ($N$) are required to safely burn leftover tokens without exceeding rolling caps.
-- **Lead-Time Calculation**: Schedules execution to commence $(N \times \text{windowHours} + \text{buffer})$ prior to the reset timestamp.
-- **Field EMA Calibration**: Continuously tracks and refines token burn velocity per wave using Exponential Moving Average (EMA):
-  $$\text{newRate} = \alpha \cdot \Delta + (1 - \alpha) \cdot \text{oldRate}$$
-  Ensures wave projections remain accurate over time across real-world workloads.
-
-### 3. 5-Level Zero-Bleed Cycle Guard
-Five concentric safety barriers ensure your quotas are never exhausted during working hours and never spill into subsequent billing cycles:
-1. **Level 1 (Pre-Reset Hard Stop)**: Automatically halts execution 20 minutes before the billing cycle reset.
-2. **Level 2 (Task-Level Pre-Flight Budget Check)**: Estimates remaining task duration against time remaining until the hard stop; skips tasks that cannot finish cleanly before cutoff.
-3. **Level 3 (Early-Reset Immediate Abort)**: Continuously checks quota reset indicators; immediately halts the wave if an unexpected early cycle reset is detected.
-4. **Level 4 (Active User Guard & Off-Hours Window)**: Pauses autonomous background runs if developer activity (file edits, unstaged or staged git changes within 15 minutes) is detected on the active repository. Operates exclusively within designated off-hours (`22:00` - `08:00` and weekends) to avoid consuming tokens during daytime work (unless quota expires within 6 hours and developer is idle).
-5. **Level 5 (Fail-Closed Protection & Fallback Schedule Confirmation)**: Aborts background scheduling (`FAIL_CLOSED_UNKNOWN_RESET`) if quota status or reset schedule cannot be authoritatively determined. When using CLIs that do not expose live quota timestamps (such as `agy`), confirming your weekly reset day and time via the menu locks in `fallback_schedule_confirmed: true`, activating safe off-hours waves with strict pre-reset Hard Stop protection.
-
-### 4. Zero-Touch Git Invisibility & Audit Isolation
-`wet` guarantees complete safety for user repositories:
-- **Phase 1 (Audit Worktree)**: Read-only exploration executes inside an ephemeral detached worktree (`.wet/audit-worktree`). Any untracked or modified files created during AI analysis are discarded completely upon completion, preserving developer working copies and active branches in their exact original state.
-- **Phase 2 & 3 (Task Worktrees & Cherry-Pick Head)**: Each task executes in an isolated worktree (`.wet/task-worktree`), runs quality gates, and integrates verified commits into `.wet/audit-head` (`ai-weekend-audit-YYYYMMDD`). Developer branches and uncommitted changes are never touched or modified.
-
-### 5. Multi-Stage Quality Gates & Self-Repair
-Every code change must satisfy strict automated verification:
-- Automatic detection of project toolchains (TypeScript `tsc`, ESLint, Prettier, Jest/Vitest, Cargo, Pytest, Go test).
-- 3-Phase verification: Typecheck $\rightarrow$ Lint $\rightarrow$ Unit Tests & Coverage.
-- Autonomous Auto-Repair: On gate failure, provides the compiler/test error diff back to the AI adapter for up to 3 repair attempts before tripping the circuit breaker.
+Subscriptions to coding agents (Claude Code, OpenAI Codex, Google Antigravity, Gemini CLI) come with
+a quota that expires: what you have not used by the weekly reset is gone. `wet` watches that quota
+and, in the last hours before it resets, while you are away, spends what is left on one repository:
+it audits the code, fixes what it finds, proves each fix with the project's own checks and leaves
+you a branch to review and a report to read. Your checkout is never touched.
 
 ---
 
-## Installation
+## What happens
 
-### Prerequisites
-- **Node.js**: version 20.x or higher
-- **pnpm**: version 8.x or higher (or `npm`)
-- **Git**: version 2.28 or higher
-- An active AI CLI tool in your `PATH` (`claude`, `codex`, `agy`, or `gemini`)
+1. **A timer wakes `wet` every 15 minutes** (`wet watch`, run by systemd or cron). A tick that has
+   nothing to do costs no tokens: reading the quota is free.
+2. **It reads the quota** of the provider you chose and works out how many rolling windows are
+   needed to use what is left (`waves = ceil(remaining % / % burned per window)`), so the last wave
+   ends just before the reset. With quiet hours on, waves are placed at night and on weekends.
+3. **When it is time, and you are not working, a wave runs:**
+   - **Audit (read-only).** The agent examines the repository through one *lens* per pass:
+     correctness and security, then tests and maintainability, then product logic, UX and
+     performance. Findings that can be fixed and verified automatically become **tasks**;
+     the others (UI/UX, product decisions, architecture, larger refactors) become **suggestions**.
+   - **Fix.** Each task runs in its own Git worktree, isolated from your checkout and from the
+     other tasks.
+   - **Verify.** The project's checks (typecheck, lint, tests) run on the change. If one fails the
+     agent gets the error and repairs its own work, a limited number of times. A change that cannot
+     be made to pass is dropped and reported.
+   - **Commit.** Verified changes are committed one by one to `ai-weekend-audit-YYYYMMDD`.
+4. **When the rolling window runs out the wave stops** and `wet` waits for it to reset; the next
+   wave carries on with the same backlog. This repeats until the quota is used, the audit finds
+   nothing more to improve, or the reset is 20 minutes away.
+5. **You review.** `.wet/REPORT-<branch>.md` lists every commit (what was found, what was done),
+   every task that failed and why, and the suggestions that need your decision. Merge the branch,
+   cherry-pick from it or delete it.
 
-### Global Setup
+When the quota renews, a new cycle starts by itself with a fresh audit. Work from an earlier cycle
+that you have not merged yet is built upon rather than redone.
 
-Clone and install dependencies:
+### What it will not do
+
+- **Touch your checkout.** No checkout, stash, commit or file change in your working tree, whatever
+  branch you are on and whatever you have uncommitted. All work happens in worktrees under `.wet/`,
+  which is hidden from `git status` through the repository's private exclude file.
+- **Spend the next cycle's quota.** Work stops 20 minutes before the reset, and stops at once if
+  the provider renews the quota earlier than expected.
+- **Guess.** If the reset time cannot be read from the provider and you have not confirmed one
+  yourself, nothing runs (*fail-closed*).
+- **Compete with you.** A wave does not start, and a running one stops after the current task,
+  while you are using the provider's CLI in a terminal or working in the repository (uncommitted
+  changes saved, or commits/checkouts made, in the last minutes). Outside quiet hours it only works
+  when the quota is about to expire.
+- **Run twice.** One provider and one armed repository per machine, one `wet` process at a time.
+- **Apply what cannot be verified.** Suggestions are written to the report and never applied.
+
+---
+
+## Install
+
+Requirements: Node.js 20 or newer, Git 2.28 or newer, and one of the supported agent CLIs logged in
+with a subscription.
+
 ```bash
 git clone https://github.com/pussilemon/WorthEveryToken.git
 cd WorthEveryToken
 pnpm install
 pnpm run build
-npm link
+npm link            # puts `wet` on your PATH
 ```
 
-Verify installation:
+## Quick start
+
 ```bash
-wet --version
-wet --help
+wet                 # first run: choose the provider, install the background watcher
+cd /path/to/repo
+wet arm             # this is the repository to work on
+wet probe           # quota as the provider reports it, and the plan
+wet doctor          # checks that everything needed is in place
 ```
 
----
+That is all: the watcher does the rest. To try it without waiting for the schedule:
 
-## Usage
-
-### 1. Interactive TUI (Recommended)
-Simply run `wet` without arguments to launch the interactive terminal interface:
 ```bash
-wet
-```
-- **First Launch**: Automatically detects installed AI CLIs in your `PATH`, lets you configure your primary provider and subscription tier, performs a live quota probe, and offers to set up the background watcher.
-- **Repository Context**: Inside any Git repository, `wet` displays current quota status, computed wave timelines, and options to arm the project, run an immediate audit, or execute tasks.
-
-### 2. Arming a Repository
-WorthEveryToken enforces a single active project per machine to avoid concurrent quota competition:
-```bash
-cd /path/to/my-repo
-wet arm
-```
-To switch active projects:
-```bash
-wet arm --force
-```
-To disarm:
-```bash
-wet disarm
+wet run --dry-run   # checks configuration, repository and quality gates; spends nothing
+wet run             # one session now: audit, fix, verify, commit
 ```
 
-### 3. Probing Usage & Wave Plan
-Inspect your provider's live quota, detected topology, and computed execution timeline:
+In the morning:
+
 ```bash
-wet probe
+wet status                                   # what happened, what is planned
+wet report                                   # the full report
+git log --oneline main..ai-weekend-audit-20261207
+git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 ```
 
-### 4. Direct CLI Execution
-You can run audits and execution waves directly from the terminal:
-```bash
-# Initialize project config and auto-detect quality gates
-wet init
+## Commands
 
-# Run Phase 1 read-only codebase audit
-wet audit
+| Command | What it does |
+| :--- | :--- |
+| `wet` | Interactive menu: setup, arm, run now, plan, report, settings |
+| `wet arm [--force]` | Make the current repository the one to work on (`--force` replaces another one) |
+| `wet disarm` | Stop working on the armed repository (a running wave is stopped) |
+| `wet pause` / `wet resume` | Keep the repository armed but start no waves (a running wave ends after its current task) |
+| `wet probe [--json]` | Read the quota and show the plan |
+| `wet status` | Schedule, last known quota and backlog, without calling the provider |
+| `wet report` | Write and print the report of the current cycle |
+| `wet doctor` | Check provider CLI, quota probe, watcher, armed project and quality gates |
+| `wet init [--force]` | Write a `wet.config.yaml` with the quality gates that were detected |
+| `wet audit [--max-tasks N]` | One read-only audit pass: findings go to the backlog, no code is changed |
+| `wet run [--dry-run] [--workers N] [--max-passes N] [--max-budget USD] [--model NAME]` | A session right now, ignoring the schedule and quiet hours |
+| `wet watch [--ignore-activity]` | One tick of the background watcher (what the timer runs) |
+| `wet service install\|uninstall\|status` | Manage the background watcher |
+| `wet cleanup` | Remove worktrees and temporary branches left by an interrupted run |
 
-# Run full audit and task execution pipeline
-wet run
+`watch`, `run` and `audit` describe what they are doing on stderr (`-v` for more); the other
+commands print only their result. `wet watch` prints one line, `ACTION: reason`, and exits with 1
+when the tick hit an error.
 
-# Resume previous run without restarting finished tasks
-wet run --resume
+## Providers
 
-# Check backlog status and progress
-wet status
+One provider is active per machine (`wet` → Settings, or `provider:` in `~/.wet/config.yaml`).
 
-# View latest Markdown telemetry report
-wet report
+| Provider | How the quota is read |
+| :--- | :--- |
+| `claude` (Claude Code) | `claude -p "/usage"`, which costs no tokens; rate-limit events of running sessions |
+| `codex` (OpenAI Codex CLI) | Rate-limit snapshots that Codex writes to its local session files |
+| `agy` (Google Antigravity CLI) | `agy usage --json` |
+| `gemini` (Gemini CLI) | Not reported by the CLI: confirm your reset day and time in Settings |
+| `custom` | The output of your own `usage_cmd` (see below) |
 
-# Clean up temporary worktrees and branches
-wet cleanup
+Whenever the quota cannot be read, `wet` falls back on the last successful reading (up to a day
+old) and then on a reset schedule you confirmed in *Settings → Configure manual weekly reset
+fallback*. Without either it stays fail-closed.
+
+How much of the cycle one rolling window burns starts from a preset and is then measured on your
+own usage, so the plan gets more accurate from the second window on.
+
+### Custom provider
+
+Any headless agent CLI can be driven through `custom_provider` in `~/.wet/config.yaml`:
+
+```yaml
+provider: custom
+custom_provider:
+  binary: my-agent
+  audit_args: ["--read-only", "--prompt", "{{PROMPT}}"]   # read-only audit pass
+  exec_args: ["--yes", "--prompt", "{{PROMPT}}"]          # task and repair sessions
+  usage_cmd: "my-agent usage"                              # optional: prints the quota
 ```
 
----
+`{{PROMPT}}` is replaced by the prompt; without it the prompt is written to the command's standard
+input. The command runs inside the worktree it has to work in and must end its answer with the
+markers the prompts ask for (`<WET_EXIT_SIGNAL status="DONE"/>`). `usage_cmd` can print lines such
+as `5-hour limit: 12% used · Resets in 3h 10m` and `Weekly limit: 40% used · Resets Mon 08:00`.
 
-## Background Daemon & SSH Headless Setup
+## The background watcher
 
-To run `wet` unattended on Linux servers and developer workstations without keeping terminal sessions open:
-
-### Install Service
 ```bash
-wet service install
-```
-This registers a `systemd --user` timer (`wet-watch.timer`) that runs every 15 minutes with zero resident RAM consumption when idle. On non-systemd environments, it automatically configures a user cron job.
-
-### Persistent SSH Sessions (Linger)
-For headless servers and SSH connections, enable systemd lingering so timers run even after disconnecting:
-```bash
-loginctl enable-linger $USER
-```
-
-### Manage Service
-```bash
-# Check service status
+wet service install     # systemd --user timer, or a crontab entry where systemd is not available
 wet service status
-
-# Inspect systemd timer
-systemctl --user list-timers | grep wet
-
-# Tail service execution logs
-journalctl --user -u wet-watch.service -n 50 -f
-
-# Uninstall background service
 wet service uninstall
+journalctl --user -u wet-watch.service -n 50    # what the last ticks did
 ```
 
----
+The watcher runs the compiled program, so build first (`pnpm run build`). On a machine you only
+reach through SSH, let the timer run while you are logged out: `loginctl enable-linger $USER`.
 
 ## Configuration
 
-Global settings are stored in `~/.wet/config.yaml`. Project-level overrides can be placed in `wet.config.yaml` at your repository root:
+### Machine-wide: `~/.wet/config.yaml`
+
+Written by the first run of `wet`. Every key is optional; these are the defaults.
 
 ```yaml
-project:
-  root: "."
-  base_branch: "main"
-  audit_branch_prefix: "ai-weekend-audit"
-  worktree_dir: ".wet/worktrees"
-  max_parallel_workers: 1
+provider: claude                 # claude | codex | agy | gemini | custom
+model_override: auto             # auto = the provider's best model
+reasoning_effort: max            # max | xhigh | high | medium | low
 
-limits:
-  max_total_tasks: 25
-  max_retries_per_task: 3
-  max_consecutive_failures: 3
-  claude_max_turns_per_task: 18
-  claude_max_budget_usd_per_task: 2.5
-  stop_at_five_hour_quota_pct: 90
-  stop_at_weekly_quota_pct: 95
+schedule:
+  target_weekly_burn_pct: 99             # stop when this much of the cycle quota is used
+  hard_stop_before_reset_minutes: 20     # no work in the last minutes before the reset
+  sub_window_stop_pct: 95                # start no new task once the rolling window is this full
+  window_hours: 5                        # length of the rolling window when the provider does not say
+  wave_buffer_minutes: 15                # slack added to the planned start
+  user_idle_minutes: 15                  # how long you must be away from the provider's CLI
+  watcher_interval_minutes: 15
+  timezone: local                        # or an IANA name such as Europe/Rome
+  quiet_hours:
+    enabled: true                        # work at night and on weekends only...
+    start: "22:00"
+    end: "08:00"
+    allow_daytime_if_expiring_within_hours: 6   # ...except when the quota is about to expire
+  # For providers that do not report their quota: your reset, confirmed by you
+  fallback_schedule_confirmed: false
+  fallback_weekly_reset_day: mon
+  fallback_weekly_reset_time: "08:00"
 
-quality_gates:
-  auto_detect: true
-  gate_timeout_sec: 120
+execution:
+  max_parallel_workers: 1          # tasks that touch different files can run in parallel
+  max_tasks_per_audit: 25
+  max_audit_passes_per_cycle: 6    # each pass looks through the next lens
+  max_retries_per_task: 3          # repair attempts when a check fails
+  max_consecutive_failures: 3      # failed tasks in a row before the wave stops
+  task_timeout_sec: 1800
+  audit_timeout_sec: 2700
 ```
 
----
+### Per project: `wet.config.yaml`
 
-## Development & Verification
+Optional. `wet init` writes one with the checks it detected; [`wet.config.example.yaml`](wet.config.example.yaml)
+documents every key. The part that matters most is `quality_gates.commands`: the checks a change
+must pass. Without a configuration they are detected from the toolchain:
 
-Run the full verification pipeline:
+| Project | Checks |
+| :--- | :--- |
+| `package.json` | the `typecheck`, `lint` and `test` scripts that exist (through pnpm, yarn or npm) |
+| `pyproject.toml` | `ruff check .`, `mypy .`, `pytest` |
+| `go.mod` | `go vet ./...`, `go test ./...` |
+| `Cargo.toml` | `cargo check`, `cargo test` |
+
+A check that already fails before `wet` changes anything is switched off for the cycle and named in
+the report. A repository with no checks at all can still be worked on, but nothing is verified:
+`wet arm` and `wet doctor` say so.
+
+### Files
+
+| Where | What |
+| :--- | :--- |
+| `~/.wet/config.yaml` | Machine-wide configuration |
+| `~/.wet/state.json` | The armed repository, its schedule and the last quota reading |
+| `~/.wet/calibration.json` | Measured burn rate per provider |
+| `~/.wet/logs/wet.log` | Everything `wet` did, in detail |
+| `<repo>/.wet/tasks.json` | The backlog of the current cycle (tasks and suggestions) |
+| `<repo>/.wet/REPORT-<branch>.md` | The report, rewritten after every wave |
+| `<repo>/.wet/logs/` | Transcripts of the agent sessions |
+| `<repo>/.wet/worktrees/`, `<repo>/.wet/audit-head/` | Working copies, removed when a wave ends |
+
+Environment variables: `WET_HOME` moves `~/.wet` elsewhere, `WET_LOG_DIR` moves the log,
+`WET_LOG_LEVEL` (`debug`, `info`, `warn`...) sets how much is shown on the terminal. `CLAUDE_CONFIG_DIR`
+and `CODEX_HOME` are honoured when the provider's own state is not in its usual place. The watcher
+is installed with the values they have at that moment.
+
+## When something is wrong
+
+- `wet doctor` names what is missing.
+- `wet status` shows the last decision of the watcher and the last error.
+- `~/.wet/logs/wet.log` and `<repo>/.wet/logs/` have the details.
+- After three waves in a row that produced nothing, `wet` gives up for the cycle instead of burning
+  quota on failures; in between it waits longer each time.
+- `wet cleanup` removes leftovers of a run that was killed; the next wave also recovers by itself.
+
+## Development
+
 ```bash
-pnpm run typecheck    # Strict TypeScript checks (noUncheckedIndexedAccess)
-pnpm run lint         # ESLint (0 errors, 0 warnings enforced)
-pnpm test             # 18 test suites, 110 unit tests
-pnpm run build        # Production compile to dist/
+pnpm run typecheck    # strict TypeScript, sources and tests
+pnpm run lint         # ESLint, no warnings allowed
+pnpm test             # unit, integration and end-to-end tests
+pnpm run build        # compile to dist/
 ```
 
----
+The tests never call a real provider and never touch `~/.wet` or the machine's services: every
+test file gets a throwaway home, and the end-to-end tests drive the real command line against a
+scripted provider (`tests/fixtures/fake-provider.mjs`) with a quota that runs out.
+
+`vendor/` holds Git submodules kept for reference; nothing in `src/` imports them and they are not
+needed to build or run. `docker/Dockerfile.sandbox` is a starting point for running `wet` inside a
+container and is not used by `wet` itself.
 
 ## License
 

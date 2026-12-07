@@ -1,152 +1,92 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { CalibrationEngine } from "../src/scheduler/calibration-engine.js";
+import { CalibrationEngine, BUILTIN_PRESETS } from "../src/scheduler/calibration-engine.js";
+import { removeDir } from "./helpers.js";
 
 describe("CalibrationEngine", () => {
-  let tmpDir: string;
+  let dir: string;
   let engine: CalibrationEngine;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wet-calib-test-"));
-    engine = new CalibrationEngine(tmpDir);
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "wet-calib-test-"));
+    engine = new CalibrationEngine(dir);
+  });
+  afterEach(() => removeDir(dir));
+
+  it("starts from a preset for the plan, then the provider, then a generic default", () => {
+    expect(engine.getRateForProvider("claude", "claude_pro")).toEqual({ rate: 13, source: "preset", samples: 0 });
+    expect(engine.getRateForProvider("claude", "claude-max-100")).toEqual({ rate: 12, source: "preset", samples: 0 });
+    expect(engine.getRateForProvider("claude", "some-unknown-plan").rate).toBe(BUILTIN_PRESETS["claude"]);
+    expect(engine.getRateForProvider("agy").rate).toBe(12);
+    expect(engine.getRateForProvider("gemini").rate).toBe(14);
+    expect(engine.getRateForProvider("custom", "auto")).toEqual({ rate: 10, source: "preset", samples: 0 });
   });
 
-  afterEach(() => {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // Ignore
-    }
-  });
+  it("replaces the preset with the first measurement and then averages", () => {
+    expect(engine.recordObservedWave({ provider: "agy", weeklyPctBefore: 10, weeklyPctAfter: 20 })).toBe(10);
+    expect(engine.getRateForProvider("agy", "agy-pro")).toEqual({ rate: 10, source: "observed", samples: 1 });
 
-  it("returns builtin presets when no observed or cached data exists", () => {
-    const claudeRate = engine.getRateForProvider("claude", "claude-pro-20");
-    expect(claudeRate.rate).toBe(9);
-    expect(claudeRate.source).toBe("preset");
+    // EMA with alpha 0.4: 0.4 * 20 + 0.6 * 10
+    expect(engine.recordObservedWave({ provider: "agy", weeklyPctBefore: 20, weeklyPctAfter: 40 })).toBe(14);
+    expect(engine.getRateForProvider("agy")).toEqual({ rate: 14, source: "observed", samples: 2 });
 
-    const codexRate = engine.getRateForProvider("codex", "codex-plus-20");
-    expect(codexRate.rate).toBe(10);
-    expect(codexRate.source).toBe("preset");
-
-    const geminiRate = engine.getRateForProvider("gemini");
-    expect(geminiRate.rate).toBe(14);
-    expect(geminiRate.source).toBe("preset");
-  });
-
-  it("records observed field wave and updates EMA calibration", () => {
-    // Wave 1: 72% -> 82% (delta: 10%)
-    const rate1 = engine.recordObservedWave({
-      provider: "claude",
-      weeklyPctBefore: 72,
-      weeklyPctAfter: 82,
-      emaAlpha: 0.4
-    });
-    expect(rate1).toBe(10);
-
-    const lookup1 = engine.getRateForProvider("claude");
-    expect(lookup1.rate).toBe(10);
-    expect(lookup1.source).toBe("observed");
-
-    // Wave 2: 82% -> 94% (delta: 12%)
-    // New EMA rate = 0.4 * 12 + 0.6 * 10 = 4.8 + 6.0 = 10.8%
-    const rate2 = engine.recordObservedWave({
-      provider: "claude",
-      weeklyPctBefore: 82,
-      weeklyPctAfter: 94,
-      emaAlpha: 0.4
-    });
-    expect(rate2).toBe(10.8);
-
-    const lookup2 = engine.getRateForProvider("claude");
-    expect(lookup2.rate).toBe(10.8);
-    expect(lookup2.source).toBe("observed");
-  });
-
-  it("discards anomalous deltas (<= 0.5% or > 60%)", () => {
-    // Anomaly: 0% delta
-    const resultZero = engine.recordObservedWave({
-      provider: "claude",
-      weeklyPctBefore: 50,
-      weeklyPctAfter: 50
-    });
-    expect(resultZero).toBeNull();
-
-    // Anomaly: 70% delta
-    const resultHuge = engine.recordObservedWave({
-      provider: "claude",
-      weeklyPctBefore: 10,
-      weeklyPctAfter: 80
-    });
-    expect(resultHuge).toBeNull();
-
-    // Rates should remain untouched (falls back to preset)
-    const lookup = engine.getRateForProvider("claude");
-    expect(lookup.source).toBe("preset");
-  });
-
-  it("gives observed field rate absolute priority over benchmark cache and presets", () => {
-    // Put a benchmark in cache
-    engine.saveBenchmarkCache({
-      fetchedAt: new Date().toISOString(),
-      rates: { claude: 15 }
-    });
-
-    const lookupBenchmark = engine.getRateForProvider("claude");
-    expect(lookupBenchmark.rate).toBe(15);
-    expect(lookupBenchmark.source).toBe("benchmark");
-
-    // Record an observed wave
-    engine.recordObservedWave({
-      provider: "claude",
-      weeklyPctBefore: 20,
-      weeklyPctAfter: 28 // delta 8%
-    });
-
-    const lookupObserved = engine.getRateForProvider("claude");
-    expect(lookupObserved.rate).toBe(8);
-    expect(lookupObserved.source).toBe("observed");
-  });
-
-  it("syncExternalBenchmarks validates JSON rates, extracts __NEXT_DATA__, and rejects invalid/NaN values", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          rates: { claude: 13, agy: -5, evil: Number.NaN, bad: 999 }
-        }),
-        { status: 200, headers: { "content-type": "application/json" } }
-      )
-    );
-
-    try {
-      await engine.syncExternalBenchmarks("https://mock.local/rates", 0);
-      const cache = engine.loadBenchmarkCache();
-      expect(cache?.rates.claude).toBe(13);
-      expect(cache?.rates.agy).toBeUndefined();
-      expect(cache?.rates.bad).toBeUndefined();
-
-      fetchSpy.mockResolvedValueOnce(
-        new Response(
-          `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
-            props: { pageProps: { rates: { codex: 16 } } }
-          })}</script></html>`,
-          { status: 200, headers: { "content-type": "text/html" } }
-        )
-      );
-
-      await engine.syncExternalBenchmarks("https://mock.local/html", 0);
-      expect(engine.loadBenchmarkCache()?.rates.codex).toBe(16);
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("recovers cleanly from corrupted calibration.json and benchmarks-cache.json", () => {
-    fs.writeFileSync(path.join(tmpDir, "calibration.json"), "{corrupt json", "utf-8");
-    fs.writeFileSync(path.join(tmpDir, "benchmarks-cache.json"), "{corrupt json", "utf-8");
-    expect(engine.loadCalibration()).toEqual({ rates: {} });
-    expect(engine.loadBenchmarkCache()).toBeNull();
+    expect(engine.recordObservedWave({ provider: "agy", weeklyPctBefore: 0, weeklyPctAfter: 14, emaAlpha: 1 })).toBe(14);
+    // Other providers are unaffected
     expect(engine.getRateForProvider("claude").source).toBe("preset");
+  });
+
+  it("scales a partial window up to a whole one", () => {
+    // 6.5 points of the week for half a window: a full window is worth 13
+    expect(engine.recordObservedWave({ provider: "claude", weeklyPctBefore: 10, weeklyPctAfter: 16.5, subWindowDeltaPct: 50 })).toBe(13);
+    expect(engine.recordObservedWave({ provider: "codex", weeklyPctBefore: 10, weeklyPctAfter: 12, subWindowDeltaPct: 0 })).toBeNull();
+    expect(engine.recordObservedWave({ provider: "codex", weeklyPctBefore: 10, weeklyPctAfter: 12, subWindowDeltaPct: -5 })).toBeNull();
+  });
+
+  it("discards measurements that cannot be right", () => {
+    expect(engine.recordObservedWave({ provider: "claude", weeklyPctBefore: 10, weeklyPctAfter: 10.3 })).toBeNull();
+    expect(engine.recordObservedWave({ provider: "claude", weeklyPctBefore: 10, weeklyPctAfter: 5 })).toBeNull();
+    expect(engine.recordObservedWave({ provider: "claude", weeklyPctBefore: 10, weeklyPctAfter: 80 })).toBeNull();
+    expect(engine.recordObservedWave({ provider: "claude", weeklyPctBefore: Number.NaN, weeklyPctAfter: 20 })).toBeNull();
+    expect(engine.getRateForProvider("claude").source).toBe("preset");
+    expect(fs.existsSync(path.join(dir, "calibration.json"))).toBe(false);
+  });
+
+  it("learns the hourly burn of a continuous session for plans without a rolling window", () => {
+    engine.recordObservedWave({ provider: "custom", weeklyPctBefore: 10, weeklyPctAfter: 30, activeHours: 4 });
+    expect(engine.getRateForProvider("custom")).toMatchObject({ source: "observed", pctPerHour: 5 });
+    // Too short or too small to tell anything about the hourly rate
+    engine.recordObservedWave({ provider: "gemini", weeklyPctBefore: 10, weeklyPctAfter: 20, activeHours: 0.1 });
+    expect(engine.getRateForProvider("gemini").pctPerHour).toBeUndefined();
+  });
+
+  it("survives a corrupted or hostile calibration file", () => {
+    const file = path.join(dir, "calibration.json");
+    fs.writeFileSync(file, "{ not json", "utf-8");
+    expect(engine.getRateForProvider("claude").source).toBe("preset");
+
+    fs.writeFileSync(file, JSON.stringify({ rates: "nope" }), "utf-8");
+    expect(engine.loadCalibration()).toEqual({ rates: {} });
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        rates: {
+          __proto__: { weeklyPctPer5hWave: 50, source: "observed", samples: 1 },
+          claude: { weeklyPctPer5hWave: -3, source: "observed", samples: 1 },
+          agy: { weeklyPctPer5hWave: "NaN", source: "observed", samples: 1 },
+          codex: { weeklyPctPer5hWave: 11, source: "observed", samples: 4, lastUpdated: "2026-12-01T00:00:00.000Z" }
+        }
+      }),
+      "utf-8"
+    );
+    expect(Object.keys(engine.loadCalibration().rates)).toEqual(["codex"]);
+    expect(engine.getRateForProvider("claude").source).toBe("preset");
+    expect(engine.getRateForProvider("codex")).toEqual({ rate: 11, source: "observed", samples: 4 });
+
+    // A new measurement repairs the file
+    engine.recordObservedWave({ provider: "claude", weeklyPctBefore: 0, weeklyPctAfter: 12 });
+    expect(JSON.parse(fs.readFileSync(file, "utf-8")).rates.claude.weeklyPctPer5hWave).toBe(12);
   });
 });

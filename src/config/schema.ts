@@ -17,8 +17,7 @@ export const CustomProviderConfigSchema = z.object({
   binary: z.string(),
   audit_args: z.array(z.string()),
   exec_args: z.array(z.string()),
-  usage_cmd: z.string().optional(),
-  use_pty: z.boolean().default(false)
+  usage_cmd: z.string().optional()
 });
 export type CustomProviderConfig = z.infer<typeof CustomProviderConfigSchema>;
 
@@ -30,8 +29,10 @@ export const QuotaBucketSchema = z.object({
   windowType: z.enum(["rolling", "fixed"]),
   durationHours: z.number().positive(),
   usedPct: z.number().min(0).max(100),
-  resetAt: z.string().datetime().nullable(),
-  confidence: z.enum(["high", "medium", "low"]).default("medium")
+  resetAt: z.string().datetime({ offset: true }).nullable(),
+  confidence: z.enum(["high", "medium", "low"]).default("medium"),
+  // Quota group label (e.g. "Gemini Models"): buckets sharing a group form one independent pool
+  group: z.string().nullable().optional()
 });
 export type QuotaBucket = z.infer<typeof QuotaBucketSchema>;
 
@@ -72,6 +73,8 @@ export const GlobalScheduleConfigSchema = z.object({
   wave_buffer_minutes: z.number().min(0).default(15),
   hard_stop_before_reset_minutes: z.number().min(1).default(20),
   min_task_reserve_minutes: z.number().min(1).default(6),
+  // Stop starting new tasks once the rolling sub-window reaches this usage (avoids half-finished tasks)
+  sub_window_stop_pct: z.number().min(50).max(100).default(95),
   user_idle_minutes: z.number().min(1).default(15),
   quiet_hours: z
     .object({
@@ -92,25 +95,29 @@ export const GlobalScheduleConfigSchema = z.object({
 export const GlobalExecutionConfigSchema = z.object({
   max_parallel_workers: z.number().int().min(1).default(1),
   max_tasks_per_audit: z.number().int().min(1).default(25),
-  max_audit_passes_per_cycle: z.number().int().min(1).default(3),
+  // Audit passes per quota cycle. Each pass looks at the project through a different lens.
+  max_audit_passes_per_cycle: z.number().int().min(1).default(6),
   max_retries_per_task: z.number().int().min(0).default(3),
   max_consecutive_failures: z.number().int().min(1).default(3),
-  task_timeout_sec: z.number().int().min(10).default(300),
-  silence_watchdog_sec: z.number().int().min(5).default(90)
+  // Wall-clock limit for one task / repair session (always clamped to the pre-reset hard stop)
+  task_timeout_sec: z.number().int().min(10).default(1800),
+  // Wall-clock limit for one read-only audit pass over the whole repository
+  audit_timeout_sec: z.number().int().min(10).default(2700)
 });
 
 export const GlobalCalibrationConfigSchema = z.object({
-  sync_external_benchmarks: z.boolean().default(true),
-  benchmark_source_url: z.string().default("https://aicodingdaily.com/subscription-usage"),
-  benchmark_cache_ttl_hours: z.number().default(168),
+  // Weight of the newest observation when learning how much of the cycle one sub-window burns
   ema_alpha: z.number().min(0.01).max(1).default(0.4)
 });
 
+export const CURRENT_CONFIG_VERSION = 3;
+
 export const GlobalConfigSchema = z.object({
+  config_version: z.number().int().default(1),
   provider: ProviderIdSchema.default("claude"),
   subscription_tier: z.string().default("auto"),
   model_override: z.string().default("auto"),
-  reasoning_effort: z.enum(["max", "high", "medium"]).default("max"),
+  reasoning_effort: z.enum(["max", "xhigh", "high", "medium", "low"]).default("max"),
   custom_provider: CustomProviderConfigSchema.optional(),
   schedule: GlobalScheduleConfigSchema.default(() => GlobalScheduleConfigSchema.parse({})),
   execution: GlobalExecutionConfigSchema.default(() => GlobalExecutionConfigSchema.parse({})),
@@ -123,14 +130,26 @@ export const ActiveProjectSchema = z.object({
   repoName: z.string(),
   armedAt: z.string().datetime(),
   auditBranch: z.string().nullable().default(null),
-  status: z.enum(["armed", "running_wave", "waiting_window_reset", "completed_cycle", "paused", "yielded_to_user"]),
+  status: z.enum([
+    "armed",
+    "running_wave",
+    "waiting_window_reset",
+    "completed_cycle",
+    "paused",
+    "yielded_to_user",
+    "cooling_down"
+  ]),
   auditPassCount: z.number().int().min(0).default(0),
   nextWakeAt: z.string().datetime().nullable().default(null),
   lastWaveStartedAt: z.string().datetime().nullable().default(null),
   lastWaveWeeklyPctBefore: z.number().min(0).max(100).nullable().default(null),
-  lockedCycleResetAt: z.string().datetime().nullable().default(null),
+  lockedCycleResetAt: z.string().datetime({ offset: true }).nullable().default(null),
   cyclePeakUsedPct: z.number().min(0).max(100).nullable().default(null),
-  lastRunError: z.string().nullable().default(null)
+  lastRunError: z.string().nullable().default(null),
+  // Consecutive waves stopped by the circuit breaker in the current cycle
+  breakerTrips: z.number().int().min(0).default(0),
+  lastOutcome: z.string().nullable().default(null),
+  lastTickAt: z.string().datetime().nullable().default(null)
 });
 
 export const LastKnownUsageSchema = z.object({
@@ -142,30 +161,53 @@ export const LastKnownUsageSchema = z.object({
   weeklyResetAt: z.string().datetime().nullable().optional(),
   window5hUsedPct: z.number().min(0).max(100).nullable().optional(),
   window5hResetAt: z.string().datetime().nullable().optional(),
-  detectedModel: z.string().nullable().optional()
+  detectedModel: z.string().nullable().optional(),
+  plan: z.string().nullable().optional(),
+  note: z.string().nullable().optional()
+});
+
+// Reference sample for passive calibration: usage is compared with a later probe of the same
+// sub-window to learn how many primary points one full sub-window is worth.
+export const CalibrationRefSchema = z.object({
+  provider: ProviderIdSchema,
+  at: z.string().datetime(),
+  subResetAt: z.string().datetime({ offset: true }),
+  subUsedPct: z.number().min(0).max(100),
+  primaryResetAt: z.string().datetime({ offset: true }),
+  primaryUsedPct: z.number().min(0).max(100)
 });
 
 export const MachineStateSchema = z.object({
   activeProject: ActiveProjectSchema.nullable().default(null),
   activeRunPid: z.number().int().nullable().default(null),
-  lastKnownUsage: LastKnownUsageSchema.nullable().default(null)
+  lastKnownUsage: LastKnownUsageSchema.nullable().default(null),
+  calibrationRef: CalibrationRefSchema.nullable().default(null)
 });
 
+export type CalibrationRef = z.infer<typeof CalibrationRefSchema>;
 export type ActiveProject = z.infer<typeof ActiveProjectSchema>;
 export type LastKnownUsage = z.infer<typeof LastKnownUsageSchema>;
 export type MachineState = z.infer<typeof MachineStateSchema>;
 
 // Task & Backlog Schemas
-export const TaskCategorySchema = z.enum([
+export const TASK_CATEGORIES = [
   "bug",
   "race_condition",
   "memory_leak",
   "security",
   "edge_case",
+  "error_handling",
+  "logic",
+  "performance",
   "test_coverage",
   "tech_debt",
-  "typing_lint"
-]);
+  "typing_lint",
+  "ui_ux",
+  "accessibility",
+  "docs",
+  "dx"
+] as const;
+export const TaskCategorySchema = z.enum(TASK_CATEGORIES);
 
 export const TaskSeveritySchema = z.enum(["critical", "high", "medium", "low"]);
 export const AgentTypeSchema = z.enum(["claude", "codex", "agy", "gemini", "custom"]);
@@ -188,11 +230,11 @@ export const TaskMetricsSchema = z.object({
 });
 
 export const TaskSchema = z.object({
-  id: z.string().regex(/^T-\d{3}$/),
-  title: z.string().min(5).max(120),
+  id: z.string().regex(/^T-\d{3,}$/),
+  title: z.string().min(3).max(200),
   category: TaskCategorySchema,
   severity: TaskSeveritySchema,
-  assigned_agent: AgentTypeSchema.optional().default("claude"),
+  assigned_agent: AgentTypeSchema.optional(),
   target_files: z
     .array(
       z.string().refine(isSafeRepoRelativePath, {
@@ -200,11 +242,14 @@ export const TaskSchema = z.object({
       })
     )
     .min(1)
-    .max(6),
+    .max(12),
   depends_on: z.array(z.string()).default([]),
-  description: z.string().min(20),
+  description: z.string().min(1),
   acceptance_criteria: z.array(z.string()).min(1),
-  estimated_complexity: TaskComplexitySchema,
+  estimated_complexity: TaskComplexitySchema.default("small"),
+  // Audit pass (1-based) and lens that produced this task
+  pass: z.number().int().min(1).optional(),
+  lens: z.string().optional(),
   status: TaskStatusSchema.default("pending"),
   retries: z.number().int().min(0).default(0),
   commit_sha: z.string().nullable().default(null),
@@ -213,11 +258,40 @@ export const TaskSchema = z.object({
   metrics: TaskMetricsSchema.optional()
 });
 
+// Improvements that need human judgment (UI/UX, product logic, architecture...). Never auto-applied:
+// they are listed in the report for the developer to review.
+export const SuggestionSchema = z.object({
+  id: z.string().regex(/^S-\d{3,}$/),
+  title: z.string().min(3).max(200),
+  area: z.string().min(1).default("other"),
+  impact: z.enum(["high", "medium", "low"]).default("medium"),
+  effort: z.enum(["small", "medium", "large"]).default("medium"),
+  files: z.array(z.string()).default([]),
+  rationale: z.string().default(""),
+  proposal: z.string().default(""),
+  pass: z.number().int().min(1).optional(),
+  lens: z.string().optional()
+});
+
+export const GateBaselineSchema = z.object({
+  name: z.string(),
+  cmd: z.string(),
+  passed: z.boolean(),
+  duration_ms: z.number().default(0),
+  note: z.string().optional()
+});
+
 export const BacklogSchema = z.object({
   generated_at: z.string().datetime(),
   base_branch: z.string(),
   audit_branch: z.string(),
-  tasks: z.array(TaskSchema)
+  tasks: z.array(TaskSchema),
+  suggestions: z.array(SuggestionSchema).default([]),
+  // Number of audit passes already executed in this cycle
+  audit_passes: z.number().int().min(0).default(1),
+  // Consecutive audit passes that produced no new task
+  empty_audit_streak: z.number().int().min(0).default(0),
+  gates_baseline: z.array(GateBaselineSchema).default([])
 });
 
 export const QualityGateCommandSchema = z.object({
@@ -227,64 +301,70 @@ export const QualityGateCommandSchema = z.object({
 
 export const ProjectConfigSchema = z.object({
   root: z.string().default("."),
-  base_branch: z.string().default("main"),
+  // "auto" = the repository's default branch (origin/HEAD, then main/master, then the current HEAD)
+  base_branch: z.string().default("auto"),
   audit_branch_prefix: z.string().default("ai-weekend-audit"),
   worktree_dir: z.string().default(".wet/worktrees"),
-  max_parallel_workers: z.number().int().min(1).default(2)
+  // Optional per-project override of execution.max_parallel_workers
+  max_parallel_workers: z.number().int().min(1).optional()
 });
 
+// Per-project overrides. Every field is optional: when omitted the machine-wide value from
+// ~/.wet/config.yaml (execution.*) applies.
 export const LimitsConfigSchema = z.object({
-  max_total_tasks: z.number().int().min(1).default(25),
-  max_retries_per_task: z.number().int().min(0).default(3),
-  max_consecutive_failures: z.number().int().min(1).default(3),
-  claude_max_turns_per_task: z.number().int().min(1).default(18),
-  claude_max_budget_usd_per_task: z.number().min(0).default(2.5),
-  claude_max_session_budget_usd: z.number().min(0).default(25.0),
-  stop_at_five_hour_quota_pct: z.number().min(1).max(100).default(90),
-  stop_at_weekly_quota_pct: z.number().min(1).max(100).default(95),
-  agy_wall_clock_timeout_sec: z.number().int().min(10).default(180),
-  agy_silence_watchdog_sec: z.number().int().min(5).default(60)
-});
-
-export const RoutingConfigSchema = z.object({
-  claude_categories: z.array(TaskCategorySchema).default(["bug", "race_condition", "memory_leak", "security", "edge_case"]),
-  agy_categories: z.array(TaskCategorySchema).default(["test_coverage", "tech_debt", "typing_lint"]),
-  agy_fallback_to_claude: z.boolean().default(true)
+  max_total_tasks: z.number().int().min(1).optional(),
+  max_retries_per_task: z.number().int().min(0).optional(),
+  max_consecutive_failures: z.number().int().min(1).optional(),
+  task_timeout_sec: z.number().int().min(10).optional(),
+  audit_timeout_sec: z.number().int().min(10).optional(),
+  // Claude Code only: per-task guards against runaway sessions (0 disables the guard)
+  claude_max_turns_per_task: z.number().int().min(0).default(80),
+  claude_max_budget_usd_per_task: z.number().min(0).default(0),
+  // Stop the wave when the summed (notional) cost reported by the provider reaches this value (0 = off)
+  max_session_budget_usd: z.number().min(0).default(0)
 });
 
 export const QualityGatesConfigSchema = z.object({
   auto_detect: z.boolean().default(true),
-  commands: z.array(QualityGateCommandSchema).default([
-    { name: "typecheck", cmd: "npm run typecheck" },
-    { name: "lint", cmd: "npm run lint" },
-    { name: "test", cmd: "npm test" }
-  ]),
-  gate_timeout_sec: z.number().int().min(5).default(120)
+  commands: z.array(QualityGateCommandSchema).default([]),
+  gate_timeout_sec: z.number().int().min(5).default(900)
 });
 
 export const AgyConfigSchema = z.object({
   binary: z.string().default("agy"),
-  use_pty: z.boolean().default(true),
-  disable_slow_mcp: z.boolean().default(true),
-  extra_args: z.array(z.string()).default(["--output-format", "json"])
+  // agy >= 1.5.25 runs fine on plain pipes; enable only for older builds that hang without a TTY
+  use_pty: z.boolean().default(false),
+  extra_args: z.array(z.string()).default([])
 });
 
 export const ClaudeConfigSchema = z.object({
   binary: z.string().default("claude"),
-  model: z.string().default("sonnet"),
-  audit_model: z.string().default("opus")
+  // Optional explicit models; when unset the global model_override / top model is used
+  model: z.string().optional(),
+  audit_model: z.string().optional()
+});
+
+export const CodexConfigSchema = z.object({
+  binary: z.string().default("codex")
+});
+
+export const GeminiConfigSchema = z.object({
+  binary: z.string().default("gemini")
 });
 
 export const ConfigSchema = z.object({
   project: ProjectConfigSchema.default(() => ProjectConfigSchema.parse({})),
   limits: LimitsConfigSchema.default(() => LimitsConfigSchema.parse({})),
-  routing: RoutingConfigSchema.default(() => RoutingConfigSchema.parse({})),
   quality_gates: QualityGatesConfigSchema.default(() => QualityGatesConfigSchema.parse({})),
   agy: AgyConfigSchema.default(() => AgyConfigSchema.parse({})),
-  claude: ClaudeConfigSchema.default(() => ClaudeConfigSchema.parse({}))
+  claude: ClaudeConfigSchema.default(() => ClaudeConfigSchema.parse({})),
+  codex: CodexConfigSchema.default(() => CodexConfigSchema.parse({})),
+  gemini: GeminiConfigSchema.default(() => GeminiConfigSchema.parse({}))
 });
 
 export type Task = z.infer<typeof TaskSchema>;
+export type Suggestion = z.infer<typeof SuggestionSchema>;
+export type GateBaseline = z.infer<typeof GateBaselineSchema>;
 export type TaskDigest = z.infer<typeof TaskDigestSchema>;
 export type Backlog = z.infer<typeof BacklogSchema>;
 export type WetConfig = z.infer<typeof ConfigSchema>;

@@ -1,272 +1,288 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MAX_ARGV_PROMPT_BYTES, parseDigest, parseExitSignal } from "../src/adapters/agent-adapter.js";
 import {
   AgyAdapter,
+  clearAgyModelsCache,
   normalizeAgyOutput,
+  parseAgyEnvelope,
   parseAgyModelsOutput,
+  resolveAgyModel,
   selectTopAgyModel
 } from "../src/adapters/agy-adapter.js";
-import { parseExitSignal, parseDigest } from "../src/adapters/agent-adapter.js";
+import { GlobalConfigSchema } from "../src/config/schema.js";
+import { DIGEST, DONE, mockCli, removeDir } from "./helpers.js";
 
-describe("AgyAdapter", () => {
-  let tmpDir: string;
-  let hangingScriptPath: string;
-  let workingScriptPath: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wet-agy-test-"));
-
-    // 1. Script that hangs silently without output (simulating issue #318 non-TTY hang)
-    hangingScriptPath = path.join(tmpDir, "mock-hanging-agy.sh");
-    fs.writeFileSync(
-      hangingScriptPath,
-      `#!/bin/bash
-sleep 10
-`,
-      { mode: 0o755 }
-    );
-
-    // 2. Script that outputs valid digest and signal
-    workingScriptPath = path.join(tmpDir, "mock-working-agy.sh");
-    fs.writeFileSync(
-      workingScriptPath,
-      `#!/bin/bash
-echo '<WET_DIGEST>'
-echo '{"files_changed": ["src/util.ts"], "summary": "Added tests", "tests_added": 2, "risks": []}'
-echo '</WET_DIGEST>'
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
-  });
-
-  afterEach(() => {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // Ignore
-    }
-  });
-
-  it("should trigger silence watchdog and terminate hanging agy process", async () => {
-    const adapter = new AgyAdapter({
-      binary: hangingScriptPath,
-      usePty: true,
-      silenceWatchdogSec: 1,
-      wallClockTimeoutSec: 5
-    });
-
-    const result = await adapter.execute("Do task", {
-      cwd: tmpDir
-    });
-
-    expect(result.status).toBe("FAILED");
-    expect(result.error).toMatch(/silence watchdog/i);
-  });
-
-  it("should successfully parse valid agy digest and exit signal", async () => {
-    const adapter = new AgyAdapter({
-      binary: workingScriptPath,
-      usePty: true,
-      silenceWatchdogSec: 5,
-      wallClockTimeoutSec: 10
-    });
-
-    const result = await adapter.execute("Do task", {
-      cwd: tmpDir
-    });
-
-    expect(result.status).toBe("DONE");
-    expect(result.digest).not.toBeNull();
-    expect(result.digest?.files_changed).toEqual(["src/util.ts"]);
-    expect(result.digest?.tests_added).toBe(2);
-  });
-
-  it("should strip ANSI sequences and unwrap JSON output correctly", () => {
-    const rawAnsiWrapped = `\u001b[32mStarting...\u001b[0m\r\n{"response": "<WET_DIGEST>\\n{\\"files_changed\\": [\\"src/foo.ts\\"], \\"summary\\": \\"Cleaned types\\", \\"tests_added\\": 0, \\"risks\\": []}\\n</WET_DIGEST>\\n<WET_EXIT_SIGNAL status=\\"DONE\\"/>"}`;
-
-    const normalized = normalizeAgyOutput(rawAnsiWrapped);
-    expect(normalized).not.toContain("\u001b[32m");
-    expect(normalized).toContain("<WET_DIGEST>");
-    expect(normalized).toContain("<WET_EXIT_SIGNAL status=\"DONE\"/>");
-
-    const signal = parseExitSignal(normalized);
-    expect(signal.status).toBe("DONE");
-
-    const digest = parseDigest(normalized);
-    expect(digest?.files_changed).toEqual(["src/foo.ts"]);
-    expect(digest?.summary).toBe("Cleaned types");
-  });
-
-  it("should successfully complete runAudit() and runRepair() without requiring <WET_DIGEST>", async () => {
-    const auditScriptPath = path.join(tmpDir, "mock-audit-agy.sh");
-    fs.writeFileSync(
-      auditScriptPath,
-      `#!/bin/bash
-echo '<WET_BACKLOG_JSON>{"project":"test","generated_at":"2026-11-25T10:00:00.000Z","base_branch":"main","audit_branch":"ai-audit","tasks":[]}</WET_BACKLOG_JSON>'
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
-
-    const adapter = new AgyAdapter({
-      binary: auditScriptPath,
-      usePty: true,
-      silenceWatchdogSec: 5,
-      wallClockTimeoutSec: 10
-    });
-
-    const auditResult = await adapter.runAudit("Run audit", tmpDir);
-    expect(auditResult.status).toBe("DONE");
-    expect(auditResult.digest).toBeNull();
-
-    const repairResult = await adapter.runRepair("Run repair", tmpDir);
-    expect(repairResult.status).toBe("DONE");
-  });
-
-  it("should invoke runAudit() with --mode plan and strictly exclude write permissions", async () => {
-    const argLogPath = path.join(tmpDir, "args-audit.log");
-    const spyScript = path.join(tmpDir, "mock-spy-audit.sh");
-    fs.writeFileSync(
-      spyScript,
-      `#!/bin/bash
-echo "$@" > "${argLogPath}"
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
-
-    const adapter = new AgyAdapter({
-      binary: spyScript,
-      usePty: false
-    });
-
-    const result = await adapter.runAudit("Analyze repo", tmpDir, {
-      model: "gemini-4-hydrogen-xhigh",
-      extraFlags: ["--effort", "max"]
-    });
-
-    expect(result.status).toBe("DONE");
-    const recordedArgs = fs.readFileSync(argLogPath, "utf-8");
-    expect(recordedArgs).toContain("--mode plan");
-    expect(recordedArgs).not.toContain("--dangerously-skip-permissions");
-    expect(recordedArgs).not.toContain("accept-edits");
-    expect(recordedArgs).toContain("--model gemini-4-hydrogen-xhigh");
-  });
-
-  it("should invoke runTask() and runRepair() with --mode accept-edits and --dangerously-skip-permissions", async () => {
-    const argLogPath = path.join(tmpDir, "args-task.log");
-    const spyScript = path.join(tmpDir, "mock-spy-task.sh");
-    fs.writeFileSync(
-      spyScript,
-      `#!/bin/bash
-echo "$@" > "${argLogPath}"
-echo '<WET_DIGEST>{"files_changed": ["src/fix.ts"], "summary": "Fixed", "tests_added": 1, "risks": []}</WET_DIGEST>'
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
-
-    const adapter = new AgyAdapter({
-      binary: spyScript,
-      usePty: false
-    });
-
-    const result = await adapter.runTask("Fix bug", tmpDir, {
-      model: "gemini-4-hydrogen-xhigh",
-      extraFlags: ["--effort", "max"]
-    });
-
-    expect(result.status).toBe("DONE");
-    const recordedArgs = fs.readFileSync(argLogPath, "utf-8");
-    expect(recordedArgs).toContain("--mode accept-edits");
-    expect(recordedArgs).toContain("--dangerously-skip-permissions");
-    expect(recordedArgs).toContain("--effort max");
-    expect(recordedArgs).toContain("--model gemini-4-hydrogen-xhigh");
-
-    const repairLogPath = path.join(tmpDir, "args-repair.log");
-    const spyRepairScript = path.join(tmpDir, "mock-spy-repair.sh");
-    fs.writeFileSync(
-      spyRepairScript,
-      `#!/bin/bash
-echo "$@" > "${repairLogPath}"
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
-    const repairAdapter = new AgyAdapter({ binary: spyRepairScript, usePty: false });
-    const repairResult = await repairAdapter.runRepair("Repair build", tmpDir, {
-      model: "gemini-4-hydrogen-xhigh"
-    });
-    expect(repairResult.status).toBe("DONE");
-    const recordedRepairArgs = fs.readFileSync(repairLogPath, "utf-8");
-    expect(recordedRepairArgs).toContain("--mode accept-edits");
-    expect(recordedRepairArgs).toContain("--dangerously-skip-permissions");
-    expect(recordedRepairArgs).toContain("--model gemini-4-hydrogen-xhigh");
-  });
-
-  it("should parse agy models output and deterministically select top reasoning model", () => {
-    const rawOutput = `
+// Output of `agy models` (agy 1.5.25)
+const MODELS_OUTPUT = `
 ⠋ Fetching available models...⠙ Fetching available models...
 gemini-4-hydrogen-high    Gemini 4 Hydrogen (High)
 gemini-4-hydrogen-xhigh   Gemini 4 Hydrogen (XHigh)
 gemini-4-hydrogen-medium  Gemini 4 Hydrogen (Medium)
 gemini-4-hydrogen-low     Gemini 4 Hydrogen (Low)
 gemini-3.8-flash-high     Gemini 3.8 Flash (High)
-gemini-3.8-flash-medium   Gemini 3.8 Flash (Medium)
-gemini-3.8-flash-low      Gemini 3.8 Flash (Low)
 claude-sonnet-4-6         Claude Sonnet 4.6 (Thinking)
 claude-opus-4-6-thinking  Claude Opus 4.6 (Thinking)
 gpt-oss-120b-medium       GPT-OSS 120B (Medium)
 `;
-    const models = parseAgyModelsOutput(rawOutput);
+
+// Output of `agy usage --json` (agy 1.5.25)
+const USAGE_JSON = JSON.stringify({
+  status: "SUCCESS",
+  response: "Gemini Models\tWeekly Limit Remaining\t42%\t2026-12-12T22:54:45Z\n",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.42, reset_time: "2026-12-12T22:54:45Z" },
+            { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-07T14:53:28Z" }
+          ]
+        }
+      ]
+    }
+  }
+});
+
+const envelope = (response: string, status = "SUCCESS") => JSON.stringify({ status, response });
+
+describe("agy output parsing", () => {
+  it("lists the models and picks the strongest reasoning one", () => {
+    const models = parseAgyModelsOutput(MODELS_OUTPUT);
+    expect(models).toHaveLength(8);
     expect(models).toContain("gemini-4-hydrogen-xhigh");
     expect(models).toContain("claude-opus-4-6-thinking");
-    expect(models).toContain("gemini-3.8-flash-high");
 
-    // Top choice should be highest reasoning model: gemini-4-hydrogen-xhigh
-    const top = selectTopAgyModel(models);
-    expect(top).toBe("gemini-4-hydrogen-xhigh");
-
-    // When xhigh is absent, claude-opus-4-6-thinking should be selected
-    const withoutXhigh = models.filter((m) => !m.includes("xhigh"));
-    expect(selectTopAgyModel(withoutXhigh)).toBe("claude-opus-4-6-thinking");
-
-    // Override must always be respected
+    expect(selectTopAgyModel(models)).toBe("gemini-4-hydrogen-xhigh");
+    expect(selectTopAgyModel(models.filter((m) => !m.includes("xhigh")))).toBe("claude-opus-4-6-thinking");
     expect(selectTopAgyModel(models, "claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
+    expect(selectTopAgyModel([])).toBeNull();
   });
 
-  it("should unwrap PTY-wrapped JSON (>120 cols line breaks) and avoid false 429 on DONE", async () => {
-    const padding = "x".repeat(140);
-    const wrappedJson = `{\n"response": "Processed ${padding} and fixed HTTP 429\nretry bug.\\n<WET_DIGEST>{\\"files_changed\\":[\\"src/api.ts\\"],\\"summary\\":\\"Fixed wrap\\",\\"tests_added\\":1,\\"risks\\":[]}</WET_DIGEST>\\n<WET_EXIT_SIGNAL status=\\"DONE\\"/>"\n}`;
+  it("turns a quota group name into a model the CLI accepts", () => {
+    const models = parseAgyModelsOutput(MODELS_OUTPUT);
+    expect(resolveAgyModel(models, undefined)).toBeNull();
+    expect(resolveAgyModel(models, "auto")).toBeNull();
+    expect(resolveAgyModel(models, "gemini-4-hydrogen-low")).toBe("gemini-4-hydrogen-low");
+    expect(resolveAgyModel(models, "gemini")).toBe("gemini-4-hydrogen-xhigh");
+    expect(resolveAgyModel(models, "Claude")).toBe("claude-opus-4-6-thinking");
+    // Unknown names are passed through: the CLI reports its own error
+    expect(resolveAgyModel(models, "mystery-model")).toBe("mystery-model");
+    expect(resolveAgyModel([], "gemini")).toBe("gemini");
+  });
 
-    const unwrapped = normalizeAgyOutput(wrappedJson);
-    expect(unwrapped).toContain("<WET_EXIT_SIGNAL status=\"DONE\"/>");
+  it("strips terminal escapes and unwraps the JSON envelope", () => {
+    const raw = `\u001b[32mStarting...\u001b[0m\r\n${envelope(`${DIGEST(["src/foo.ts"], "Cleaned types")}\n${DONE}`)}`;
+    const normalized = normalizeAgyOutput(raw);
+    expect(normalized).not.toContain("\u001b[32m");
+    expect(parseExitSignal(normalized).status).toBe("DONE");
+    expect(parseDigest(normalized)).toMatchObject({ files_changed: ["src/foo.ts"], summary: "Cleaned types" });
+    expect(normalizeAgyOutput("plain answer")).toBe("plain answer");
+  });
+
+  it("recovers an envelope broken by terminal line wrapping", () => {
+    const padding = "x".repeat(140);
+    const wrapped = `{\n"response": "Processed ${padding} and fixed HTTP 429\nretry bug.\\n${DIGEST(["src/api.ts"], "Fixed wrap", 1).replace(/"/g, '\\"')}\\n<WET_EXIT_SIGNAL status=\\"DONE\\"/>"\n}`;
+    const unwrapped = normalizeAgyOutput(wrapped);
+    expect(unwrapped).toContain(DONE);
     expect(parseDigest(unwrapped)?.files_changed).toEqual(["src/api.ts"]);
   });
 
-  it("should classify case-insensitive rate-limit errors on non-zero exit in AgyAdapter", async () => {
-    const rateLimitBin = path.join(tmpDir, "mock-agy-ratelimit.sh");
-    fs.writeFileSync(
-      rateLimitBin,
-      `#!/bin/bash
-echo "Error: Rate Limit Exceeded in Weekly Quota · Resets Mon 08:00 AM"
-exit 1
-`,
-      { mode: 0o755 }
-    );
+  it("reads the status and the error of the envelope", () => {
+    expect(parseAgyEnvelope(envelope("hi"))).toEqual({ status: "SUCCESS", error: null });
+    expect(parseAgyEnvelope('{"status":"ERROR","error":"model not found"}')).toEqual({ status: "ERROR", error: "model not found" });
+    expect(parseAgyEnvelope('{"status":"ERROR","error":{"message":"quota exceeded"}}')).toEqual({ status: "ERROR", error: "quota exceeded" });
+    expect(parseAgyEnvelope("no json here")).toEqual({ status: null, error: null });
+    expect(parseAgyEnvelope("{ broken")).toEqual({ status: null, error: null });
+  });
+});
 
-    const adapter = new AgyAdapter({ binary: rateLimitBin, usePty: false });
-    const res = await adapter.runTask("Do task", tmpDir);
-    expect(res.status).toBe("RATE_LIMITED");
-    expect(res.exitCode).toBe(429);
-    expect(res.rateLimitType).toBe("weekly");
+describe("AgyAdapter", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "wet-agy-test-"));
+    clearAgyModelsCache();
+  });
+  afterEach(() => {
+    clearAgyModelsCache();
+    removeDir(dir);
+  });
+
+  const cliWith = (behavior: Parameters<typeof mockCli>[1] = {}, name?: string) =>
+    mockCli(dir, { byFirstArg: { models: { stdout: MODELS_OUTPUT }, usage: { stdout: USAGE_JSON } }, ...behavior }, name);
+
+  it("audits in plan mode and can never be given write permissions", async () => {
+    const cli = cliWith({ stdout: envelope(`<WET_BACKLOG_JSON>{}</WET_BACKLOG_JSON>\n${DONE}`) });
+    const adapter = new AgyAdapter({ binary: cli.bin });
+    const result = await adapter.runAudit("Analyze repo", dir, {
+      model: "gemini-4-hydrogen-xhigh",
+      // Even if a caller asks for it, the audit stays read-only
+      extraFlags: ["--effort", "max", "--mode", "accept-edits", "--dangerously-skip-permissions"],
+      timeoutSec: 600
+    });
+
+    expect(result.status).toBe("DONE");
+    expect(result.digest).toBeNull();
+    expect(cli.lastCall().argv).toEqual([
+      "-p", "Analyze repo", "--output-format", "json", "--effort", "max", "--mode", "plan",
+      "--model", "gemini-4-hydrogen-xhigh", "--print-timeout", "600s"
+    ]);
+    expect(cli.lastCall().stdin).toBe("");
+  });
+
+  it("executes and repairs with edits accepted inside the worktree", async () => {
+    const cli = cliWith({ stdout: envelope(`${DIGEST(["src/fix.ts"], "Fixed", 1)}\n${DONE}`) });
+    const adapter = new AgyAdapter({ binary: cli.bin });
+
+    const task = await adapter.runTask("Fix bug", dir, { model: "gemini", extraFlags: ["--effort", "high"] });
+    expect(task.status).toBe("DONE");
+    expect(task.digest?.files_changed).toEqual(["src/fix.ts"]);
+    expect(cli.lastCall().argv).toEqual([
+      "-p", "Fix bug", "--output-format", "json", "--effort", "high", "--mode", "accept-edits", "--dangerously-skip-permissions",
+      // "gemini" is a quota group: the best Gemini model of `agy models` is used
+      "--model", "gemini-4-hydrogen-xhigh", "--print-timeout", "1800s"
+    ]);
+    expect(fs.realpathSync(cli.lastCall().cwd)).toBe(fs.realpathSync(dir));
+
+    const repair = await adapter.runRepair("Repair build", dir);
+    expect(repair.status).toBe("DONE");
+    const argv = cli.lastCall().argv;
+    expect(argv).toContain("accept-edits");
+    expect(argv).toContain("--dangerously-skip-permissions");
+    // No model requested: the CLI default is used, with maximum effort
+    expect(argv).not.toContain("--model");
+    expect(argv.slice(argv.indexOf("--effort"), argv.indexOf("--effort") + 2)).toEqual(["--effort", "max"]);
+  });
+
+  it("keeps the JSON envelope even when the project config asks for another output format", async () => {
+    const cli = cliWith({ stdout: envelope(DONE) });
+    const adapter = new AgyAdapter({ binary: cli.bin, extraArgs: ["--output-format", "stream-json", "--sandbox"] });
+    await adapter.runAudit("Audit", dir);
+    const argv = cli.lastCall().argv;
+    expect(argv.filter((a) => a === "--output-format")).toHaveLength(1);
+    expect(argv).not.toContain("stream-json");
+    expect(argv).toContain("--sandbox");
+  });
+
+  it("trims an over-long prompt to fit the command line, keeping its head and tail", async () => {
+    const cli = cliWith({ stdout: envelope(DONE) });
+    const prompt = `HEAD-INSTRUCTIONS ${"d".repeat(400_000)} TAIL-PROTOCOL`;
+    const result = await new AgyAdapter({ binary: cli.bin }).runAudit(prompt, dir);
+    expect(result.status).toBe("DONE");
+    const sent = cli.lastCall().argv[1]!;
+    expect(Buffer.byteLength(sent)).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
+    expect(sent.startsWith("HEAD-INSTRUCTIONS")).toBe(true);
+    expect(sent.endsWith("TAIL-PROTOCOL")).toBe(true);
+    expect(sent).toContain("content trimmed by wet");
+  });
+
+  it("fails with the reason given in the envelope", async () => {
+    const cli = cliWith({ stdout: '{"status":"ERROR","error":"model gemini-9 not found"}' });
+    const result = await new AgyAdapter({ binary: cli.bin }).runTask("Work", dir);
+    expect(result.status).toBe("FAILED");
+    expect(result.exitCode).toBe(1);
+    expect(result.error).toBe("agy reported status ERROR: model gemini-9 not found");
+  });
+
+  it("recognises quota errors on stderr and inside the envelope", async () => {
+    const stderrLimit = cliWith({ exitCode: 1, stderr: "Error: Rate Limit Exceeded in Weekly Quota · Resets Mon 08:00 AM\n" }, "stderr.cjs");
+    const res = await new AgyAdapter({ binary: stderrLimit.bin }).runTask("Do task", dir);
+    expect(res).toMatchObject({ status: "RATE_LIMITED", exitCode: 429, rateLimitType: "weekly" });
+    expect(new Date(res.rateLimitReset!).getDay()).toBe(1);
+
+    const envelopeLimit = cliWith({ stdout: '{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded, try again in 2 hours 10 minutes"}' }, "envelope.cjs");
+    const res2 = await new AgyAdapter({ binary: envelopeLimit.bin }).runTask("Do task", dir);
+    expect(res2).toMatchObject({ status: "RATE_LIMITED", rateLimitType: "5h" });
+    const waitMs = new Date(res2.rateLimitReset!).getTime() - Date.now();
+    expect(waitMs).toBeGreaterThan(2 * 3600_000);
+    expect(waitMs).toBeLessThan(2.25 * 3600_000);
+  });
+
+  it("does not mistake a completed answer about rate limits for a quota error", async () => {
+    const cli = cliWith({ stdout: envelope("The rate limit middleware returns HTTP 429 too early. Nothing to change.") });
+    const result = await new AgyAdapter({ binary: cli.bin }).runTask("Review the limiter", dir);
+    expect(result.status).toBe("FAILED");
+    expect(result.exitCode).toBe(0);
+    expect(result.error).toContain("without the <WET_EXIT_SIGNAL");
+  });
+
+  it("stops a run that exceeds the wall clock", async () => {
+    const cli = cliWith({ sleepMs: 10_000, stdout: envelope(DONE) });
+    const started = Date.now();
+    const result = await new AgyAdapter({ binary: cli.bin }).runTask("Slow", dir, { timeoutSec: 1 });
+    expect(result.status).toBe("FAILED");
+    expect(result.error).toContain("wall-clock timeout of 1s");
+    expect(Date.now() - started).toBeLessThan(6000);
+    expect(cli.lastCall().argv.slice(-2)).toEqual(["--print-timeout", "1s"]);
+
+    const late = await new AgyAdapter({ binary: cli.bin }).runTask("Late", dir, { deadlineAt: new Date(Date.now() - 1) });
+    expect(late).toMatchObject({ status: "FAILED", exitCode: 124 });
+  });
+
+  it("works through a pseudo-terminal when configured, including the time limit", async () => {
+    const ok = cliWith({ stdout: envelope(`${DIGEST(["src/util.ts"], "Added tests", 2)}\n${DONE}`) }, "pty-ok.cjs");
+    const adapter = new AgyAdapter({ binary: ok.bin, usePty: true, wallClockTimeoutSec: 20 });
+    const result = await adapter.runTask("Do work", dir);
+    expect(result.status).toBe("DONE");
+    expect(result.digest).toMatchObject({ files_changed: ["src/util.ts"], tests_added: 2 });
+
+    const hanging = cliWith({ sleepMs: 15_000, stdout: envelope(DONE) }, "pty-hang.cjs");
+    const started = Date.now();
+    const timedOut = await new AgyAdapter({ binary: hanging.bin, usePty: true }).runTask("Hang", dir, { timeoutSec: 1 });
+    expect(timedOut).toMatchObject({ status: "FAILED", exitCode: 124, digest: null });
+    expect(timedOut.error).toContain("wall-clock timeout");
+    expect(Date.now() - started).toBeLessThan(6000);
+  });
+
+  it("reads the quota from `agy usage --json` without spending tokens", async () => {
+    const cli = cliWith();
+    const usage = await new AgyAdapter({ binary: cli.bin }).probeUsage();
+    expect(cli.lastCall().argv).toEqual(["usage", "--json"]);
+    expect(usage.source).toBe("cli_probe");
+    expect(usage.weeklyUsedPct).toBe(58);
+    expect(usage.window5hUsedPct).toBe(10);
+    expect(usage.weeklyResetAt?.toISOString()).toBe("2026-12-12T22:54:45.000Z");
+    expect(usage.buckets).toHaveLength(2);
+  });
+
+  it("explains a failed quota probe instead of inventing figures", async () => {
+    const old = mockCli(dir, { byFirstArg: { usage: { exitCode: 1, stderr: "error: unknown command 'usage'\n" } } }, "old.cjs");
+    const usage = await new AgyAdapter({ binary: old.bin }).probeUsage();
+    expect(usage.source).toBe("fallback_manual");
+    expect(usage.buckets).toEqual([]);
+    expect(usage.note).toContain("agy usage failed (exit 1)");
+    expect(usage.note).toContain("unknown command");
+
+    const empty = mockCli(dir, { byFirstArg: { usage: { stdout: '{"status":"SUCCESS","command":{"data":{"groups":[]}}}' } } }, "empty.cjs");
+    expect((await new AgyAdapter({ binary: empty.bin }).probeUsage()).note).toBe("agy usage returned no quota buckets");
+
+    const missing = await new AgyAdapter({ binary: path.join(dir, "no-such-agy") }).probeUsage();
+    expect(missing.source).toBe("fallback_manual");
+    expect(missing.note).toBeTruthy();
+  });
+
+  it("chooses the top model from the CLI's own list, or lets the CLI decide", async () => {
+    const cli = cliWith();
+    const adapter = new AgyAdapter({ binary: cli.bin });
+    expect(adapter.getTopModelProfile(GlobalConfigSchema.parse({ provider: "agy" }))).toEqual({
+      model: "gemini-4-hydrogen-xhigh",
+      effort: "max",
+      extraFlags: ["--effort", "max"]
+    });
+    expect(adapter.getTopModelProfile(GlobalConfigSchema.parse({ provider: "agy", model_override: "claude-sonnet-4-6", reasoning_effort: "high" }))).toEqual({
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      extraFlags: ["--effort", "high"]
+    });
+    expect(await adapter.discoverTopModel()).toBe("gemini-4-hydrogen-xhigh");
+
+    clearAgyModelsCache();
+    const broken = new AgyAdapter({ binary: path.join(dir, "no-such-agy") });
+    expect(broken.getTopModelProfile(GlobalConfigSchema.parse({ provider: "agy" })).model).toBe("auto");
+    expect(await broken.checkInstalled()).toEqual({ available: false });
   });
 });

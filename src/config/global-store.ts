@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import yaml from "yaml";
 import {
+  CURRENT_CONFIG_VERSION,
   GlobalConfigSchema,
   MachineStateSchema,
   type WetGlobalConfig,
@@ -10,11 +11,17 @@ import {
   type ActiveProject,
   type LastKnownUsage
 } from "./schema.js";
+import { execaSync } from "execa";
 import { logger } from "../utils/logger.js";
 import { writeFileAtomic } from "../utils/fs.js";
 
+/**
+ * Machine-wide state directory. `WET_HOME` relocates it (tests, sandboxes, several accounts on
+ * one machine); the default is `~/.wet`.
+ */
 export function getGlobalWetDir(): string {
-  const dir = path.join(os.homedir(), ".wet");
+  const override = process.env.WET_HOME?.trim();
+  const dir = override ? path.resolve(override) : path.join(os.homedir(), ".wet");
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -33,24 +40,71 @@ export function hasGlobalConfig(): boolean {
   return fs.existsSync(getGlobalConfigPath());
 }
 
+/** Values that older releases wrote into every config file as "defaults" and that were far too low. */
+const LEGACY_PINNED_DEFAULTS: Array<{ section: string; key: string; legacy: number }> = [
+  { section: "execution", key: "task_timeout_sec", legacy: 300 },
+  { section: "execution", key: "max_audit_passes_per_cycle", legacy: 3 }
+];
+
+/**
+ * Brings a config file written by an older release up to date. Old files pinned the defaults of
+ * their time (a 5 minute task timeout, for instance): those are dropped so the current defaults
+ * apply, while anything the user actually changed is kept.
+ */
+export function migrateGlobalConfig(raw: unknown): { config: Record<string, any>; notes: string[] } {
+  const config: Record<string, any> = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as object) } : {};
+  const notes: string[] = [];
+  const version = typeof config.config_version === "number" ? config.config_version : 1;
+
+  if (version < CURRENT_CONFIG_VERSION) {
+    for (const { section, key, legacy } of LEGACY_PINNED_DEFAULTS) {
+      const block = config[section];
+      if (block && typeof block === "object" && block[key] === legacy) {
+        config[section] = { ...block };
+        delete config[section][key];
+        notes.push(`${section}.${key}: legacy default ${legacy} replaced by the current default`);
+      }
+    }
+    if (config.calibration && typeof config.calibration === "object") {
+      // The external benchmark feed was removed: rates are learned from this machine's own usage
+      const { ema_alpha } = config.calibration;
+      config.calibration = ema_alpha !== undefined ? { ema_alpha } : {};
+    }
+  }
+  config.config_version = CURRENT_CONFIG_VERSION;
+  return { config, notes };
+}
+
+/**
+ * Loads `config.yaml`. A missing file means defaults; a file that exists but is invalid is an
+ * error on purpose: silently falling back to defaults could point wet at the wrong provider.
+ */
 export function loadGlobalConfig(): WetGlobalConfig {
   const configPath = getGlobalConfigPath();
   if (!fs.existsSync(configPath)) {
-    return GlobalConfigSchema.parse({});
+    return GlobalConfigSchema.parse({ config_version: CURRENT_CONFIG_VERSION });
   }
+  let parsed: unknown;
   try {
-    const raw = fs.readFileSync(configPath, "utf-8");
-    const parsed = yaml.parse(raw);
-    return GlobalConfigSchema.parse(parsed ?? {});
-  } catch (err) {
-    logger.warn({ err }, "Failed to parse ~/.wet/config.yaml, falling back to defaults");
-    return GlobalConfigSchema.parse({});
+    parsed = yaml.parse(fs.readFileSync(configPath, "utf-8"));
+  } catch (err: any) {
+    throw new Error(`Cannot read ${configPath}: ${err?.message ?? String(err)}`);
   }
+  const { config, notes } = migrateGlobalConfig(parsed);
+  for (const note of notes) logger.debug({ note }, "Global config migration");
+  const result = GlobalConfigSchema.safeParse(config);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(
+      `Invalid ${configPath}: ${issue ? `${issue.path.join(".") || "(root)"}: ${issue.message}` : "unknown error"}. Fix the file or delete it to start from defaults.`
+    );
+  }
+  return result.data;
 }
 
 export function saveGlobalConfig(config: WetGlobalConfig): void {
   const configPath = getGlobalConfigPath();
-  writeFileAtomic(configPath, yaml.stringify(config));
+  writeFileAtomic(configPath, yaml.stringify({ ...config, config_version: CURRENT_CONFIG_VERSION }));
   logger.info({ configPath }, "Saved global configuration");
 }
 
@@ -83,6 +137,65 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+/** When the process `pid` was started (1 second resolution), or null when that cannot be read. */
+function getProcessStartMs(pid: number): number | null {
+  try {
+    const { stdout } = execaSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      timeout: 3000,
+      env: { ...process.env, LC_ALL: "C" }
+    });
+    const ms = Date.parse(stdout.trim());
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+interface RunLockRecord {
+  pid: number;
+  startedAt?: string;
+}
+
+function readRunLock(): RunLockRecord | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(getRunLockPath(), "utf-8"));
+    return typeof parsed?.pid === "number" ? (parsed as RunLockRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the process that wrote a lock record is still running. PIDs are recycled by the OS: a
+ * live process that was started after the lock was written is somebody else.
+ */
+function isLockOwnerAlive(lock: RunLockRecord): boolean {
+  if (!isPidAlive(lock.pid)) return false;
+  const lockedAt = lock.startedAt ? Date.parse(lock.startedAt) : Number.NaN;
+  const startedAt = getProcessStartMs(lock.pid);
+  if (!Number.isFinite(lockedAt) || startedAt === null) return true; // cannot tell: assume it is
+  return startedAt <= lockedAt + 2000;
+}
+
+/** True when `pid` is another process that currently holds the run lock (i.e. a running wave). */
+export function isRunLockHolder(pid: number): boolean {
+  if (pid === process.pid) return false;
+  const lock = readRunLock();
+  return lock !== null && lock.pid === pid && isLockOwnerAlive(lock);
+}
+
+/** Asks a running wave to stop (it saves its backlog and report before exiting). */
+function stopActiveRun(pid: number | null | undefined): void {
+  // Never signal a PID that is not provably the wave: a stale PID may belong to another program
+  if (!pid || !isRunLockHolder(pid)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+    logger.info({ pid }, "Sent SIGTERM to the running wave");
+  } catch (err) {
+    logger.warn({ err }, "Failed to stop the running wave");
+  }
+}
+
 export interface ArmProjectResult {
   success: boolean;
   conflict?: boolean;
@@ -107,14 +220,7 @@ export function armProject(
     }
 
     // Force replacement: terminate any active process running on the previous project
-    if (state.activeRunPid && isPidAlive(state.activeRunPid)) {
-      try {
-        process.kill(state.activeRunPid, "SIGTERM");
-        logger.info({ pid: state.activeRunPid }, "Sent SIGTERM to previous active run PID");
-      } catch (err) {
-        logger.warn({ err }, "Failed to terminate previous run PID");
-      }
-    }
+    stopActiveRun(state.activeRunPid);
   }
 
   const newProject: ActiveProject = {
@@ -129,7 +235,10 @@ export function armProject(
     lastWaveWeeklyPctBefore: null,
     lockedCycleResetAt: null,
     cyclePeakUsedPct: null,
-    lastRunError: null
+    lastRunError: null,
+    breakerTrips: 0,
+    lastOutcome: null,
+    lastTickAt: null
   };
 
   state.activeProject = newProject;
@@ -146,13 +255,7 @@ export function armProject(
 export function disarmProject(): ActiveProject | null {
   const state = loadMachineState();
   const previous = state.activeProject;
-  if (state.activeRunPid && isPidAlive(state.activeRunPid)) {
-    try {
-      process.kill(state.activeRunPid, "SIGTERM");
-    } catch {
-      // Ignore
-    }
-  }
+  stopActiveRun(state.activeRunPid);
   state.activeProject = null;
   state.activeRunPid = null;
   saveMachineState(state);
@@ -223,23 +326,14 @@ export function tryAcquireRunLock(pid = process.pid): { acquired: boolean; holde
   };
 
   if (tryCreate()) {
+    installExitCleanup(pid);
     return { acquired: true, holderPid: pid };
   }
 
-  // Check if existing lock holder is stale/dead
-  let holderPid: number | undefined;
-  try {
-    const raw = fs.readFileSync(lockPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.pid === "number") {
-      holderPid = parsed.pid;
-    }
-  } catch {
-    // Malformed lock file: treat as stale
-  }
-
-  if (holderPid !== undefined && holderPid !== pid && isPidAlive(holderPid)) {
-    return { acquired: false, holderPid };
+  // Is the existing lock held by a process that is still running?
+  const existing = readRunLock();
+  if (existing && existing.pid !== pid && isLockOwnerAlive(existing)) {
+    return { acquired: false, holderPid: existing.pid };
   }
 
   // Stale lock (dead PID or malformed): clean up and retry once atomically
@@ -250,33 +344,50 @@ export function tryAcquireRunLock(pid = process.pid): { acquired: boolean; holde
   }
 
   if (tryCreate()) {
+    installExitCleanup(pid);
     return { acquired: true, holderPid: pid };
   }
 
-  try {
-    const raw = fs.readFileSync(lockPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    return { acquired: false, holderPid: typeof parsed?.pid === "number" ? parsed.pid : undefined };
-  } catch {
-    return { acquired: false };
-  }
+  const winner = readRunLock();
+  return { acquired: false, ...(winner ? { holderPid: winner.pid } : {}) };
+}
+
+let exitCleanupInstalled = false;
+
+/**
+ * A wave can end through `process.exit()` (Ctrl-C, SIGTERM from systemd): make sure the lock and
+ * the recorded PID never outlive the process that owns them.
+ */
+function installExitCleanup(pid: number): void {
+  if (exitCleanupInstalled || pid !== process.pid) return;
+  exitCleanupInstalled = true;
+  process.on("exit", () => {
+    try {
+      const lockPath = getRunLockPath();
+      if (fs.existsSync(lockPath) && JSON.parse(fs.readFileSync(lockPath, "utf-8"))?.pid === process.pid) {
+        fs.unlinkSync(lockPath);
+      }
+      const statePath = getMachineStatePath();
+      if (fs.existsSync(statePath)) {
+        const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+        if (state?.activeRunPid === process.pid) {
+          state.activeRunPid = null;
+          writeFileAtomic(statePath, JSON.stringify(state, null, 2));
+        }
+      }
+    } catch {
+      // Best effort: a stale lock is detected and replaced by the next run anyway
+    }
+  });
 }
 
 export function releaseRunLock(pid = process.pid): void {
-  const lockPath = getRunLockPath();
-  if (!fs.existsSync(lockPath)) return;
+  const lock = readRunLock();
+  // Somebody else's live lock is not ours to remove
+  if (lock && lock.pid !== pid && isLockOwnerAlive(lock)) return;
   try {
-    const raw = fs.readFileSync(lockPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.pid === "number" && parsed.pid !== pid && isPidAlive(parsed.pid)) {
-      return;
-    }
+    fs.unlinkSync(getRunLockPath());
   } catch {
-    // Ignore parse error, allow unlink
-  }
-  try {
-    fs.unlinkSync(lockPath);
-  } catch {
-    // Ignore
+    // Already gone
   }
 }

@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import { logger } from "../utils/logger.js";
-import type { AnomalyReport } from "../telemetry/burn-profiler.js";
+export interface AnomalyReport {
+  loopDetected: boolean;
+  reason?: string;
+}
 
 export type CircuitBreakerState = "CLOSED" | "HALF_OPEN" | "OPEN";
 

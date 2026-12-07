@@ -104,3 +104,9 @@ export function zonedWallTimeToUtc(
 
   return new Date(guess);
 }
+
+/** "Sat, Dec 12, 11:54 PM" in the machine's locale: a moment is always shown with its day. */
+export function formatWhen(date: Date | null | undefined): string {
+  if (!date || Number.isNaN(date.getTime())) return "unknown";
+  return date.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}

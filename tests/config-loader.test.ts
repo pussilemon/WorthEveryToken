@@ -3,7 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import yaml from "yaml";
-import { loadConfig, getWetDir, autoDetectQualityGates, compilePrompt, loadBacklog, resolvePromptPath } from "../src/config/loader.js";
+import { loadConfig, getWetDir, autoDetectQualityGates, compilePrompt, loadBacklog, resolvePromptPath,
+  quarantineBacklog,
+  archiveBacklog
+} from "../src/config/loader.js";
 
 describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () => {
   let tmpDir: string;
@@ -24,7 +27,9 @@ describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () =
 
     expect(config).toBeDefined();
     expect(config.project.root).toBe(path.resolve(tmpDir));
-    expect(config.project.base_branch).toBe("main");
+    expect(config.project.base_branch).toBe("auto");
+    // Nothing to detect in an empty directory: no invented commands
+    expect(config.quality_gates.commands).toEqual([]);
   });
 
   it("should load wet.config.yaml inside directory when passing directory path", () => {
@@ -150,5 +155,70 @@ describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () =
     } finally {
       process.chdir(prevCwd);
     }
+  });
+
+  it("refuses an invalid or unreadable wet.config.yaml instead of silently using defaults", () => {
+    const configFile = path.join(tmpDir, "wet.config.yaml");
+    fs.writeFileSync(configFile, yaml.stringify({ limits: { max_total_tasks: "many" } }), "utf-8");
+    expect(() => loadConfig(tmpDir)).toThrow(/Invalid .*wet\.config\.yaml: limits\.max_total_tasks/);
+
+    fs.writeFileSync(configFile, "project: [unclosed", "utf-8");
+    expect(() => loadConfig(tmpDir)).toThrow(/Cannot read .*wet\.config\.yaml/);
+
+    // An empty file is a valid "all defaults" configuration
+    fs.writeFileSync(configFile, "", "utf-8");
+    expect(loadConfig(tmpDir).project.audit_branch_prefix).toBe("ai-weekend-audit");
+  });
+
+  it("detects only the Node checks that really exist", () => {
+    const write = (pkg: unknown, extra: Record<string, string> = {}) => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, "node-"));
+      fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(pkg), "utf-8");
+      for (const [name, content] of Object.entries(extra)) fs.writeFileSync(path.join(dir, name), content, "utf-8");
+      return dir;
+    };
+
+    // The placeholder left by `npm init` always fails: not a gate
+    expect(autoDetectQualityGates(write({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }))).toEqual([]);
+    expect(autoDetectQualityGates(write({ name: "no-scripts" }))).toEqual([]);
+
+    expect(
+      autoDetectQualityGates(write({ scripts: { test: "vitest run", lint: "eslint .", typecheck: "tsc --noEmit" } }, { "pnpm-lock.yaml": "" }))
+    ).toEqual([
+      { name: "typecheck", cmd: "pnpm run typecheck" },
+      { name: "lint", cmd: "pnpm run lint" },
+      { name: "test", cmd: "pnpm test" }
+    ]);
+
+    // TypeScript without a typecheck script is still type-checked
+    expect(
+      autoDetectQualityGates(write({ devDependencies: { typescript: "^5" }, scripts: { test: "jest" } }, { "tsconfig.json": "{}", "yarn.lock": "" }))
+    ).toEqual([
+      { name: "typecheck", cmd: "npx --no-install tsc --noEmit" },
+      { name: "test", cmd: "yarn test" }
+    ]);
+    expect(autoDetectQualityGates(write("not an object" as unknown))).toEqual([]);
+  });
+
+  it("sets an unreadable backlog aside and archives the backlog of a finished cycle", () => {
+    const wetDir = path.join(tmpDir, ".wet");
+    fs.mkdirSync(wetDir, { recursive: true });
+    const tasksPath = path.join(wetDir, "tasks.json");
+
+    expect(quarantineBacklog(tasksPath)).toBeNull();
+    expect(archiveBacklog(tmpDir)).toBeNull();
+
+    fs.writeFileSync(tasksPath, "{ broken", "utf-8");
+    const moved = quarantineBacklog(tasksPath)!;
+    expect(path.basename(moved)).toMatch(/^tasks-invalid-.*\.json$/);
+    expect(fs.existsSync(tasksPath)).toBe(false);
+    expect(fs.readFileSync(moved, "utf-8")).toBe("{ broken");
+
+    fs.writeFileSync(tasksPath, JSON.stringify({ generated_at: new Date().toISOString(), base_branch: "main", audit_branch: "b", tasks: [] }), "utf-8");
+    // Backlogs written before suggestions existed still load, with the new fields defaulted
+    expect(loadBacklog(tasksPath)).toMatchObject({ suggestions: [], audit_passes: 1, empty_audit_streak: 0, gates_baseline: [] });
+    const archived = archiveBacklog(tmpDir)!;
+    expect(path.basename(archived)).toMatch(/^tasks-completed-.*\.json$/);
+    expect(fs.existsSync(tasksPath)).toBe(false);
   });
 });

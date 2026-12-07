@@ -1,8 +1,12 @@
 import pc from "picocolors";
 import type { WavePlan } from "../scheduler/wave-planner.js";
 import type { UsageSnapshot } from "../adapters/agent-adapter.js";
-import type { ActiveProject, QuotaTopologyType } from "../config/schema.js";
+import type { ActiveProject, QuotaBucket, QuotaTopologyType } from "../config/schema.js";
 import type { WatcherServiceStatus } from "../scheduler/service-installer.js";
+import { getVersion } from "../utils/version.js";
+import { formatWhen } from "../utils/time.js";
+
+export { formatWhen };
 
 export function formatTopologyLabel(type?: QuotaTopologyType | null): string {
   switch (type) {
@@ -13,10 +17,36 @@ export function formatTopologyLabel(type?: QuotaTopologyType | null): string {
     case "ROLLING_ONLY":
       return "Rolling-Only (Quiet Hours Windows)";
     case "MULTI_BUCKET_CASCADE":
-      return "Multi-Model Cascade (Opus -> Sonnet / o3)";
+      return "Multi-Model Cascade (best model first)";
     default:
-      return "Standard Adaptive Topology";
+      return "Unknown (quota not detected)";
   }
+}
+
+const STATUS_LABELS: Record<ActiveProject["status"], string> = {
+  armed: "armed (waiting for the right moment)",
+  running_wave: "running a wave",
+  waiting_window_reset: "waiting for the rolling window to reset",
+  completed_cycle: "done for this cycle",
+  paused: "paused (run 'wet resume' to continue)",
+  yielded_to_user: "yielded (you are active)",
+  cooling_down: "cooling down after a failed wave"
+};
+
+export function formatStatusLabel(status: ActiveProject["status"]): string {
+  return STATUS_LABELS[status] ?? status;
+}
+
+export function formatPct(value: number | null | undefined): string {
+  return value === null || value === undefined ? "n/a" : `${Number(value.toFixed(1))}%`;
+}
+
+
+export function formatBucketLine(bucket: QuotaBucket): string {
+  const scope = bucket.model ? `model ${bucket.model}` : (bucket.group ?? "account");
+  const window = bucket.durationHours >= 24 ? `${Math.round(bucket.durationHours / 24)}d` : `${bucket.durationHours}h`;
+  const reset = bucket.resetAt ? formatWhen(new Date(bucket.resetAt)) : "unknown";
+  return `[${bucket.id}] ${bucket.role === "primary" ? "cycle" : "rolling"} ${window} · ${scope} · used ${formatPct(bucket.usedPct)} · resets ${reset}`;
 }
 
 export function formatHeaderBanner(options: {
@@ -27,11 +57,13 @@ export function formatHeaderBanner(options: {
   watcher?: WatcherServiceStatus | null;
   plan?: WavePlan | null;
   topologyType?: QuotaTopologyType | null;
+  /** Where the quota figures come from when they are not a live reading */
+  quotaNote?: string | null;
 }): string {
   const line = pc.cyan("─".repeat(64));
   const lines: string[] = [
     line,
-    pc.bold(pc.cyan("  WorthEveryToken (wet) v2.3.0 — Zero-Bleed Autonomous Token Burner")),
+    pc.bold(pc.cyan(`  WorthEveryToken (wet) v${getVersion()} — Zero-Bleed Autonomous Token Burner`)),
     line
   ];
 
@@ -42,55 +74,80 @@ export function formatHeaderBanner(options: {
   const topologyStr = formatTopologyLabel(options.topologyType);
   lines.push(`  ${pc.bold("Topology:")}    ${pc.magenta(topologyStr)}`);
 
-  // Invisibility & Guard Status
-  lines.push(`  ${pc.bold("Invisibility:")} ${pc.green("Activity Guard: active ✓")} | ${pc.green("Repo HEAD untouched ✓")}`);
-
   // Watcher status line
   const watcherStr = options.watcher?.active
     ? pc.green(`Active (${options.watcher.method}) ✓`)
-    : pc.yellow("Inactive / manual");
+    : pc.yellow("Inactive: nothing runs in the background (Settings → install watcher)");
   lines.push(`  ${pc.bold("Watcher:")}     ${watcherStr}`);
 
   // Active project line
   if (options.activeProject) {
+    const status = options.activeProject.status;
+    const label = formatStatusLabel(status);
     const statusColor =
-      options.activeProject.status === "running_wave"
-        ? pc.green(options.activeProject.status)
-        : options.activeProject.status === "waiting_window_reset"
-        ? pc.yellow(options.activeProject.status)
-        : options.activeProject.status === "yielded_to_user"
-        ? pc.yellow("yielded_to_user (paused for user activity)")
-        : pc.cyan(options.activeProject.status);
+      status === "running_wave"
+        ? pc.green(label)
+        : status === "armed" || status === "completed_cycle"
+          ? pc.cyan(label)
+          : pc.yellow(label);
     lines.push(`  ${pc.bold("Project:")}     ${pc.bold(options.activeProject.repoName)} [${statusColor}]`);
     lines.push(`              ${pc.dim(options.activeProject.repoPath)}`);
+    if (options.activeProject.lastRunError) {
+      lines.push(`              ${pc.red(`Last error: ${options.activeProject.lastRunError.slice(0, 160)}`)}`);
+    }
   } else {
     lines.push(`  ${pc.bold("Project:")}     ${pc.dim("No armed project on this machine")}`);
   }
 
   // Quota & Wave plan summary
-  if (options.usage) {
-    const weeklyUsed = options.usage.weeklyUsedPct !== null ? `${options.usage.weeklyUsedPct}%` : "n/a";
-    const window5h = options.usage.window5hUsedPct !== null ? `${options.usage.window5hUsedPct}%` : "n/a";
+  if (options.usage && (options.usage.weeklyUsedPct !== null || options.usage.window5hUsedPct !== null)) {
+    const weeklyUsed = formatPct(options.usage.weeklyUsedPct);
+    const window5h = formatPct(options.usage.window5hUsedPct);
     lines.push(`  ${pc.bold("Quota:")}       Macro-cycle: ${pc.yellow(weeklyUsed)} | Rolling window: ${pc.yellow(window5h)}`);
+    if (options.usage.weeklyResetAt) {
+      lines.push(`              ${pc.dim(`Cycle resets ${formatWhen(options.usage.weeklyResetAt)}`)}`);
+    }
+  } else {
+    lines.push(`  ${pc.bold("Quota:")}       ${pc.yellow("not reported by the provider CLI")}`);
+  }
+  if (options.quotaNote) {
+    lines.push(`              ${pc.dim(options.quotaNote)}`);
   }
 
   if (options.plan) {
-    const remStr = `${options.plan.remainingPct.toFixed(1)}%`;
-    const wavesStr = options.plan.wavesNeeded > 0 ? `${options.plan.wavesNeeded} waves planned` : "No waves";
-    lines.push(`  ${pc.bold("Schedule:")}    Target remaining: ${pc.cyan(remStr)} | ${pc.bold(wavesStr)}`);
+    if (options.plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
+      lines.push(
+        `  ${pc.bold("Schedule:")}    ${pc.red("Fail-closed: the reset time is unknown, no tokens will be burned")}`
+      );
+      lines.push(`              ${pc.dim("Settings → Configure manual weekly reset fallback")}`);
+    } else {
+      const remStr = `${options.plan.remainingPct.toFixed(1)}%`;
+      const wavesStr = options.plan.wavesNeeded > 0 ? `${options.plan.wavesNeeded} waves planned` : "No waves";
+      lines.push(`  ${pc.bold("Schedule:")}    Target remaining: ${pc.cyan(remStr)} | ${pc.bold(wavesStr)}`);
+      const unused = options.plan.expectedUnusedPct ?? 0;
+      if (unused >= 1) {
+        lines.push(`              ${pc.yellow(`About ${formatPct(unused)} will probably expire unused: too little time before the reset`)}`);
+      }
 
-    // Zero-Bleed status
-    const hardStopStr = options.plan.hardStopAt ? options.plan.hardStopAt.toLocaleTimeString() : "active";
-    lines.push(`  ${pc.bold("Zero-Bleed:")}  ${pc.red(`Hard Stop at ${hardStopStr} (Zero-Bleed pre-reset safeguard) ✓`)}`);
+      // Zero-Bleed status
+      lines.push(
+        `  ${pc.bold("Zero-Bleed:")}  ${pc.red(`Hard Stop at ${formatWhen(options.plan.hardStopAt)} (Zero-Bleed pre-reset safeguard) ✓`)}`
+      );
 
-    if (options.plan.action === "WAIT_UNTIL_START") {
-      lines.push(`              ${pc.magenta(`Scheduled start: ${options.plan.plannedStartAt.toLocaleString()}`)}`);
-    } else if (options.plan.action === "START_WAVE_NOW") {
-      lines.push(`              ${pc.green(`IN PROGRESS: Wave ${options.plan.waveIndex} of ${options.plan.wavesNeeded}`)}`);
-    } else if (options.plan.action === "WAIT_WINDOW_UNLOCK" && options.plan.nextWakeAt) {
-      lines.push(`              ${pc.yellow(`Waiting for rolling window unlock: ${options.plan.nextWakeAt.toLocaleTimeString()}`)}`);
-    } else if (options.plan.action === "STOP_BEFORE_RESET") {
-      lines.push(`              ${pc.red(`Pre-reset Hard Stop active: no tokens from new cycle will be used`)}`);
+      if (options.plan.action === "WAIT_UNTIL_START") {
+        lines.push(`              ${pc.magenta(`Scheduled start: ${formatWhen(options.plan.plannedStartAt)}`)}`);
+      } else if (options.plan.action === "START_WAVE_NOW") {
+        const feasible = options.plan.timeline.length;
+        lines.push(
+          `              ${pc.green(feasible > 1 ? `Due now: the first of ${feasible} waves that fit before the reset` : "Due now: a wave can start")}`
+        );
+      } else if (options.plan.action === "WAIT_WINDOW_UNLOCK" && options.plan.nextWakeAt) {
+        lines.push(`              ${pc.yellow(`Waiting for rolling window unlock: ${formatWhen(options.plan.nextWakeAt)}`)}`);
+      } else if (options.plan.action === "STOP_BEFORE_RESET") {
+        lines.push(`              ${pc.red(`Pre-reset Hard Stop active: no tokens from new cycle will be used`)}`);
+      } else if (options.plan.action === "QUOTA_ALREADY_BURNED") {
+        lines.push(`              ${pc.green("Quota already used up for this cycle: nothing left to burn")}`);
+      }
     }
   }
 
@@ -100,7 +157,7 @@ export function formatHeaderBanner(options: {
 
 export function formatWaveTimelineTable(plan: WavePlan): string {
   if (plan.timeline.length === 0) {
-    return pc.dim("No waves scheduled in current window.");
+    return pc.dim(`No waves scheduled in current window. ${plan.summary}`);
   }
 
   const lines: string[] = [
@@ -109,10 +166,9 @@ export function formatWaveTimelineTable(plan: WavePlan): string {
   ];
 
   for (const entry of plan.timeline) {
-    const isCurrent = plan.action === "START_WAVE_NOW" && plan.waveIndex === entry.waveIndex;
-    const prefix = isCurrent ? pc.green(" ▶ ") : "   ";
-    const timeStr = entry.plannedStartAt.toLocaleString();
-    const burnStr = `~${entry.estimatedBurnPct}% quota`;
+    const prefix = entry.due ? pc.green(" ▶ ") : "   ";
+    const timeStr = entry.due ? "now" : formatWhen(entry.plannedStartAt);
+    const burnStr = `~${formatPct(entry.estimatedBurnPct)} of the cycle quota`;
     const modelTag = entry.model ? ` [${entry.model}]` : "";
     lines.push(
       `${prefix}${pc.bold(`Wave ${entry.waveIndex}`)}: ${pc.cyan(timeStr)} (${pc.yellow(burnStr)})${modelTag}`
@@ -120,30 +176,52 @@ export function formatWaveTimelineTable(plan: WavePlan): string {
   }
 
   lines.push(pc.dim("─".repeat(60)));
-  lines.push(
-    `Zero-Bleed Hard Stop: ${pc.red(plan.hardStopAt.toLocaleTimeString())} (pre-reset safeguard)`
-  );
+  lines.push(`Zero-Bleed Hard Stop: ${pc.red(formatWhen(plan.hardStopAt))} (pre-reset safeguard)`);
+  if ((plan.expectedUnusedPct ?? 0) >= 1) {
+    lines.push(
+      pc.yellow(`About ${formatPct(plan.expectedUnusedPct)} of the cycle quota will probably expire unused: too little time is left before the reset.`)
+    );
+  }
+  lines.push(pc.dim(plan.summary));
 
   return lines.join("\n");
 }
 
-export function formatUsageReport(usage: UsageSnapshot): string {
+export function formatUsageReport(usage: UsageSnapshot, buckets: QuotaBucket[] = usage.buckets): string {
   const lines: string[] = [
     pc.bold("Provider Limits & Quota Probe:"),
-    `• Provider: ${pc.green(usage.provider)}`,
+    `• Provider: ${pc.green(usage.provider)}${usage.plan ? ` (${usage.plan})` : ""}`,
     `• Data source: ${pc.cyan(usage.source)}`,
-    `• Quota consumed: ${usage.weeklyUsedPct !== null ? pc.yellow(`${usage.weeklyUsedPct}%`) : "unknown"}`,
-    `• Primary cycle reset: ${usage.weeklyResetAt ? pc.magenta(usage.weeklyResetAt.toLocaleString()) : "not detected"}`,
-    `• Rolling window: ${usage.window5hUsedPct !== null ? pc.yellow(`${usage.window5hUsedPct}%`) : "unknown"}`,
-    `• Rolling reset: ${usage.window5hResetAt ? pc.magenta(usage.window5hResetAt.toLocaleTimeString()) : "not detected"}`
+    `• Quota consumed: ${usage.weeklyUsedPct !== null ? pc.yellow(formatPct(usage.weeklyUsedPct)) : "unknown"}`,
+    `• Primary cycle reset: ${usage.weeklyResetAt ? pc.magenta(formatWhen(usage.weeklyResetAt)) : "not detected"}`,
+    `• Rolling window: ${usage.window5hUsedPct !== null ? pc.yellow(formatPct(usage.window5hUsedPct)) : "unknown"}`,
+    `• Rolling reset: ${usage.window5hResetAt ? pc.magenta(formatWhen(usage.window5hResetAt)) : "not detected"}`
   ];
 
-  if (usage.buckets && usage.buckets.length > 0) {
-    lines.push(`• Detected buckets (${usage.buckets.length}):`);
-    for (const b of usage.buckets) {
-      lines.push(`  - [${b.id}] role: ${b.role}, duration: ${b.durationHours}h, used: ${b.usedPct}%`);
+  if (buckets && buckets.length > 0) {
+    lines.push(`• Detected buckets (${buckets.length}):`);
+    for (const b of buckets) {
+      lines.push(`  - ${formatBucketLine(b)}`);
     }
+  }
+  if (usage.note) {
+    lines.push(`• Note: ${pc.yellow(usage.note)}`);
   }
 
   return lines.join("\n");
+}
+
+/** A plain aligned table: header, rule and one line per row (no index column, unlike console.table). */
+export function formatTable(rows: Array<Record<string, string | number>>, maxCellWidth = 72): string {
+  const first = rows[0];
+  if (!first) return "";
+  const columns = Object.keys(first);
+  const clip = (value: string | number | undefined): string => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length > maxCellWidth ? `${text.slice(0, maxCellWidth - 1)}…` : text;
+  };
+  const cells = rows.map((row) => columns.map((column) => clip(row[column])));
+  const widths = columns.map((column, i) => Math.max(column.length, ...cells.map((row) => row[i]!.length)));
+  const line = (values: string[]): string => values.map((value, i) => value.padEnd(widths[i]!)).join("  ").trimEnd();
+  return [pc.bold(line(columns)), pc.dim(widths.map((w) => "─".repeat(w)).join("  ")), ...cells.map(line)].join("\n");
 }

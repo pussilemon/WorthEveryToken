@@ -1,20 +1,61 @@
 import fs from "node:fs";
 import path from "node:path";
-import { type WetConfig, type Backlog, type Task, type WetGlobalConfig } from "../config/schema.js";
-import { GitManager } from "../git/git-manager.js";
+import {
+  TASK_CATEGORIES,
+  type WetConfig,
+  type Backlog,
+  type Task,
+  type WetGlobalConfig,
+  type QuotaBucket
+} from "../config/schema.js";
+import { GitManager, AuditBranchBusyError } from "../git/git-manager.js";
 import { DagScheduler, type TaskExecutionOutcome } from "./dag-scheduler.js";
-import { type AgentAdapter } from "../adapters/agent-adapter.js";
+import { type AgentAdapter, type ExecutionResult, parseFixPlanMd } from "../adapters/agent-adapter.js";
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { QualityGatesRunner } from "./quality-gates.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { CycleGuard } from "../scheduler/cycle-guard.js";
-import { QuotaGuard } from "../telemetry/quota-guard.js";
-import { BurnProfiler } from "../telemetry/burn-profiler.js";
 import { Reporter } from "../telemetry/reporter.js";
-import { compilePrompt, loadBacklog, saveBacklog, getWetDir, autoDetectQualityGates } from "../config/loader.js";
-import { parseBacklogJson, parseFixPlanMd, type ExecutionResult } from "../adapters/agent-adapter.js";
+import {
+  compilePrompt,
+  loadBacklog,
+  saveBacklog,
+  getWetDir,
+  autoDetectQualityGates,
+  quarantineBacklog
+} from "../config/loader.js";
+import {
+  AUDIT_LENSES,
+  breakDependencyCycles,
+  describeKnownItems,
+  highestItemNumber,
+  lensForPass,
+  parseAuditOutput
+} from "./audit.js";
 import { logger } from "../utils/logger.js";
 import { loadGlobalConfig } from "../config/global-store.js";
+import { ensureWetIgnored } from "../utils/git-root.js";
+
+export type WaveOutcome =
+  | "COMPLETED"
+  | "RATE_LIMITED_5H"
+  | "RATE_LIMITED_WEEKLY"
+  | "TARGET_REACHED"
+  | "BUDGET_REACHED"
+  | "HARD_STOP_REACHED"
+  | "CIRCUIT_BREAKER"
+  | "STOPPED"
+  | "EARLY_RESET_DETECTED"
+  | "YIELDED_TO_USER";
+
+export interface SafetyCheckResult {
+  allowed: boolean;
+  reason?: string;
+  /** How the wave must end when the check refuses to continue */
+  outcome?: WaveOutcome;
+  /** When the limit that stopped the wave is lifted (ISO timestamp), if known */
+  resetAt?: string;
+}
 
 export interface OrchestratorRunOptions {
   dryRun?: boolean;
@@ -23,24 +64,33 @@ export interface OrchestratorRunOptions {
   resume?: boolean;
   hardStopAt?: Date;
   selectedModel?: string | null;
-  onBeforeTaskCheck?: () => Promise<{ allowed: boolean; reason?: string }>;
+  /** Upper bound of audit passes for this run (defaults to execution.max_audit_passes_per_cycle) */
+  maxAuditPasses?: number;
+  /** Called before every audit pass and every task: quota, cycle and user-activity guards */
+  onBeforeTaskCheck?: () => Promise<SafetyCheckResult>;
+  /** Live quota state reported by the provider while it works */
+  onUsageObserved?: (buckets: QuotaBucket[]) => void;
 }
 
 export interface WaveRunResult {
-  outcome:
-    | "COMPLETED"
-    | "RATE_LIMITED_5H"
-    | "RATE_LIMITED_WEEKLY"
-    | "HARD_STOP_REACHED"
-    | "CIRCUIT_BREAKER"
-    | "STOPPED"
-    | "EARLY_RESET_DETECTED"
-    | "YIELDED_TO_USER";
+  outcome: WaveOutcome;
   stopReason: string;
   tasksCompleted: number;
   tasksFailed: number;
+  /** Tasks finished during this wave only */
+  tasksCompletedThisWave: number;
+  auditPassesThisWave: number;
   reportPath?: string;
+  rateLimitReset?: string;
 }
+
+type AuditPassResult =
+  | { status: "ok"; newTasks: number; newSuggestions: number }
+  | { status: "rate_limited"; type: "5h" | "weekly"; reset?: string }
+  | { status: "failed"; error: string };
+
+/** A quota bucket is considered exhausted from this usage on (the provider refuses new work). */
+const EXHAUSTED_PCT = 99.5;
 
 export class Orchestrator {
   private readonly config: WetConfig;
@@ -49,18 +99,23 @@ export class Orchestrator {
   private readonly adapter: AgentAdapter;
   private readonly qualityGatesRunner: QualityGatesRunner;
   private readonly circuitBreaker: CircuitBreaker;
-  private readonly quotaGuard: QuotaGuard;
-  private readonly burnProfiler: BurnProfiler;
+  private readonly wetDir: string;
+  private readonly tasksPath: string;
+  private readonly logsDir: string;
   private stopRequested = false;
   private stopReason = "Backlog completed";
-  private rateLimitType?: "5h" | "weekly";
+  private stopOutcome: WaveOutcome = "COMPLETED";
+  private rateLimitReset?: string;
+  private lastQuotaVerifyMs = 0;
 
   constructor(config: WetConfig, adapter?: AgentAdapter, globalConfig?: WetGlobalConfig) {
     this.config = config;
     this.globalConfig = globalConfig ?? loadGlobalConfig();
-    const wetDir = getWetDir(config.project.root);
+    this.wetDir = getWetDir(config.project.root);
+    this.tasksPath = path.join(this.wetDir, "tasks.json");
+    this.logsDir = path.join(this.wetDir, "logs");
 
-    if (config.quality_gates.auto_detect) {
+    if (config.quality_gates.auto_detect && config.quality_gates.commands.length === 0) {
       config.quality_gates.commands = autoDetectQualityGates(config.project.root);
     }
 
@@ -78,108 +133,212 @@ export class Orchestrator {
         defaultModel: config.claude?.model
       });
 
-    this.qualityGatesRunner = new QualityGatesRunner(
-      config.quality_gates.commands,
-      config.quality_gates.gate_timeout_sec
-    );
+    this.qualityGatesRunner = new QualityGatesRunner(config.quality_gates.commands, config.quality_gates.gate_timeout_sec);
 
     this.circuitBreaker = new CircuitBreaker({
-      maxConsecutiveFailures: config.limits.max_consecutive_failures
+      maxConsecutiveFailures: config.limits.max_consecutive_failures ?? this.globalConfig.execution.max_consecutive_failures
     });
-
-    this.quotaGuard = new QuotaGuard(
-      {
-        claudeMaxSessionBudgetUsd: config.limits.claude_max_session_budget_usd,
-        stopAtFiveHourQuotaPct: config.limits.stop_at_five_hour_quota_pct,
-        stopAtWeeklyQuotaPct: config.limits.stop_at_weekly_quota_pct
-      },
-      path.join(wetDir, "quota-state.json")
-    );
-
-    this.burnProfiler = new BurnProfiler();
   }
 
-  private requestStop(reason: string): void {
+  private get taskTimeoutSec(): number {
+    return this.config.limits.task_timeout_sec ?? this.globalConfig.execution.task_timeout_sec;
+  }
+
+  private get auditTimeoutSec(): number {
+    return this.config.limits.audit_timeout_sec ?? this.globalConfig.execution.audit_timeout_sec;
+  }
+
+  private requestStop(outcome: WaveOutcome, reason: string): void {
     if (!this.stopRequested) {
       this.stopRequested = true;
+      this.stopOutcome = outcome;
       this.stopReason = reason;
     }
   }
 
-  public async runAudit(maxTasks?: number, selectedModel?: string | null): Promise<Backlog> {
-    const max = maxTasks ?? this.globalConfig.execution.max_tasks_per_audit ?? this.config.limits.max_total_tasks;
-    logger.info({ maxTasks: max, provider: this.adapter.provider }, "Starting Phase 1 Read-Only Codebase Audit");
+  private requestRateLimitStop(type: "5h" | "weekly", reset?: string): void {
+    this.rateLimitReset = reset;
+    this.requestStop(
+      type === "weekly" ? "RATE_LIMITED_WEEKLY" : "RATE_LIMITED_5H",
+      `Rate limit encountered (${type}): ${reset ?? "wait for reset"}`
+    );
+  }
 
-    const wetDir = getWetDir(this.config.project.root);
-    fs.mkdirSync(wetDir, { recursive: true });
+  /**
+   * A failed run may simply mean the quota ran out. Error texts differ per provider and version,
+   * the usage probe does not: ask it (at most once a minute) whether a bucket is exhausted.
+   */
+  private async verifyQuotaExhaustion(): Promise<{ type: "5h" | "weekly"; reset?: string } | null> {
+    if (Date.now() - this.lastQuotaVerifyMs < 60_000) return null;
+    this.lastQuotaVerifyMs = Date.now();
+    try {
+      const usage = await this.adapter.probeUsage();
+      const primary = usage.buckets.filter((b) => b.role === "primary").sort((a, b) => b.usedPct - a.usedPct)[0];
+      const sub = usage.buckets.filter((b) => b.role === "sub_window").sort((a, b) => b.usedPct - a.usedPct)[0];
+      if (primary && primary.usedPct >= EXHAUSTED_PCT) return { type: "weekly", reset: primary.resetAt ?? undefined };
+      if (sub && sub.usedPct >= EXHAUSTED_PCT) return { type: "5h", reset: sub.resetAt ?? undefined };
+    } catch {
+      // The probe is advisory
+    }
+    return null;
+  }
 
+  private async newBacklog(): Promise<Backlog> {
+    return {
+      generated_at: new Date().toISOString(),
+      base_branch: await this.gitManager.resolveBaseRef(),
+      audit_branch: this.gitManager.auditBranch,
+      tasks: [],
+      suggestions: [],
+      audit_passes: 0,
+      empty_audit_streak: 0,
+      gates_baseline: []
+    };
+  }
+
+  private loadExistingBacklog(): Backlog | null {
+    if (!fs.existsSync(this.tasksPath)) return null;
+    const backlog = loadBacklog(this.tasksPath);
+    if (!backlog) {
+      // Never overwrite a backlog that cannot be read: keep it aside for inspection
+      const moved = quarantineBacklog(this.tasksPath);
+      logger.warn({ moved }, "Existing tasks.json is not a valid backlog: set aside, starting a new one");
+    }
+    return backlog;
+  }
+
+  /** wet's working directory inside the repository, kept out of `git status` from the first moment. */
+  private prepareWetDir(): void {
+    fs.mkdirSync(this.wetDir, { recursive: true });
+    ensureWetIgnored(this.config.project.root);
+  }
+
+  private async runAuditPass(
+    backlog: Backlog,
+    options: { maxTasks?: number; selectedModel?: string | null; deadlineAt?: Date; onUsageObserved?: (b: QuotaBucket[]) => void }
+  ): Promise<AuditPassResult> {
+    const pass = backlog.audit_passes + 1;
+    const lens = lensForPass(pass);
+    const max = options.maxTasks ?? this.config.limits.max_total_tasks ?? this.globalConfig.execution.max_tasks_per_audit;
+    logger.info({ pass, lens: lens.id, maxTasks: max, provider: this.adapter.provider }, "Starting Phase 1 read-only audit pass");
+
+    this.prepareWetDir();
     const auditWorktreePath = await this.gitManager.createAuditWorktree();
     let result: ExecutionResult;
 
     try {
       const auditPrompt = compilePrompt("prompts/phase1-audit.md", {
         REPO_PATH: path.resolve(auditWorktreePath),
-        MAX_TASKS: String(max)
+        MAX_TASKS: String(max),
+        LENS_NAME: lens.name,
+        LENS_FOCUS: lens.focus,
+        PASS_NUMBER: String(pass),
+        DEPTH_NOTE:
+          lens.round > 1
+            ? `This lens was already used ${lens.round - 1} time(s) in this cycle. Go deeper: read the modules and code paths that the findings listed below do not touch.`
+            : "",
+        KNOWN_ITEMS: describeKnownItems(backlog),
+        QUALITY_GATES: this.qualityGatesRunner.getActiveGates().map((g) => g.name).join(", ") || "none (no automated checks)",
+        CATEGORIES: TASK_CATEGORIES.join(" | ")
       });
 
       const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
-      const effectiveAuditModel = selectedModel ?? modelProfile.model;
       result = await this.adapter.runAudit(auditPrompt, auditWorktreePath, {
-        model: effectiveAuditModel,
+        model: options.selectedModel ?? modelProfile.model,
         extraFlags: modelProfile.extraFlags,
-        allowedTools: "Read,Glob,Grep",
-        phase: "audit"
+        timeoutSec: this.auditTimeoutSec,
+        deadlineAt: options.deadlineAt,
+        phase: "audit",
+        logFile: path.join(this.logsDir, `audit-pass-${pass}.log`)
       });
     } finally {
       await this.gitManager.removeAuditWorktree();
     }
 
-    if (result.status === "RATE_LIMITED") {
-      throw new Error(`${this.adapter.provider} is rate limited: ${result.rateLimitReset ?? "try again later"}`);
+    if (result.observedBuckets) options.onUsageObserved?.(result.observedBuckets);
+
+    // An answer that contains a backlog is a finished audit, whatever the exit status says
+    const parsed = parseAuditOutput(result.output, {
+      lastTaskNumber: highestItemNumber(backlog.tasks.map((t) => t.id)),
+      lastSuggestionNumber: highestItemNumber(backlog.suggestions.map((s) => s.id)),
+      maxTasks: max,
+      pass,
+      lens: lens.id,
+      knownTitles: new Set([...backlog.tasks, ...backlog.suggestions].map((i) => i.title.toLowerCase()))
+    });
+
+    if (!parsed) {
+      if (result.status === "RATE_LIMITED") {
+        return { status: "rate_limited", type: result.rateLimitType ?? "5h", reset: result.rateLimitReset };
+      }
+      const exhausted = await this.verifyQuotaExhaustion();
+      if (exhausted) return { status: "rate_limited", ...exhausted };
+      const detail = result.error ?? "the answer did not contain a JSON backlog in <WET_BACKLOG_JSON> tags";
+      return { status: "failed", error: `Audit pass ${pass} (${lens.name}) produced no usable backlog: ${detail}` };
     }
 
-    const parsedBacklog = parseBacklogJson(result.output);
-    if (!parsedBacklog) {
-      throw new Error("Phase 1 Audit did not return valid JSON in <WET_BACKLOG_JSON> tags");
+    for (const note of parsed.notes) logger.debug({ note }, "Audit normalization");
+
+    backlog.tasks.push(...parsed.tasks);
+    backlog.suggestions.push(...parsed.suggestions);
+    backlog.audit_passes = pass;
+    backlog.empty_audit_streak =
+      parsed.tasks.length === 0 && parsed.suggestions.length === 0 ? backlog.empty_audit_streak + 1 : 0;
+    saveBacklog(this.tasksPath, backlog);
+
+    const planSection =
+      `## Audit pass ${pass}: ${lens.name}\n\n` +
+      (parseFixPlanMd(result.output) ??
+        (parsed.tasks.map((t) => `- **[${t.id}] ${t.title}** (${t.severity}, ${t.category})\n  ${t.description}`).join("\n") ||
+          "_No executable task found in this pass._")) +
+      "\n\n";
+    const planPath = path.join(this.wetDir, "fix_plan.md");
+    if (pass === 1 || !fs.existsSync(planPath)) {
+      fs.writeFileSync(planPath, `# WorthEveryToken Fix Plan\n\nAudit branch: \`${backlog.audit_branch}\`\n\n${planSection}`, "utf-8");
+    } else {
+      fs.appendFileSync(planPath, planSection, "utf-8");
     }
 
-    // Save tasks.json
-    const tasksPath = path.join(wetDir, "tasks.json");
-    saveBacklog(tasksPath, parsedBacklog);
-    logger.info({ taskCount: parsedBacklog.tasks.length }, "Audit backlog saved to tasks.json");
+    logger.info(
+      { pass, lens: lens.id, tasks: parsed.tasks.length, suggestions: parsed.suggestions.length },
+      "Audit pass merged into backlog"
+    );
+    return { status: "ok", newTasks: parsed.tasks.length, newSuggestions: parsed.suggestions.length };
+  }
 
-    // Save fix_plan.md
-    const fixPlanMd = parseFixPlanMd(result.output);
-    const planContent =
-      fixPlanMd ??
-      `# WorthEveryToken Fix Plan\n\nGenerated: ${parsedBacklog.generated_at}\n\n` +
-        parsedBacklog.tasks
-          .map((t) => `### [${t.id}] ${t.title} (${t.severity} - ${t.assigned_agent ?? this.adapter.provider})\n${t.description}\n`)
-          .join("\n");
+  /** Runs one audit pass (the first of a new cycle, or the next lens of the current one). */
+  public async runAudit(maxTasks?: number, selectedModel?: string | null): Promise<Backlog> {
+    await this.gitManager.checkPreflight();
+    const backlog = this.loadExistingBacklog() ?? (await this.newBacklog());
+    this.gitManager.useAuditBranch(backlog.audit_branch);
+    this.qualityGatesRunner.applyBaseline(backlog.gates_baseline);
 
-    fs.writeFileSync(path.join(wetDir, "fix_plan.md"), planContent, "utf-8");
-    logger.info("Human-readable plan saved to fix_plan.md");
-
-    return parsedBacklog;
+    const result = await this.runAuditPass(backlog, { maxTasks, selectedModel });
+    if (result.status === "rate_limited") {
+      throw new Error(`${this.adapter.provider} is rate limited: ${result.reset ?? "try again later"}`);
+    }
+    if (result.status === "failed") {
+      throw new Error(result.error);
+    }
+    return backlog;
   }
 
   public async runWave(options: OrchestratorRunOptions = {}): Promise<WaveRunResult> {
     const startTime = Date.now();
     this.stopRequested = false;
     this.stopReason = "Backlog completed";
-    this.rateLimitType = undefined;
+    this.stopOutcome = "COMPLETED";
+    this.rateLimitReset = undefined;
 
     await this.gitManager.checkPreflight();
 
-    const wetDir = getWetDir(this.config.project.root);
-    const tasksPath = path.join(wetDir, "tasks.json");
-    let backlog: Backlog | null = fs.existsSync(tasksPath) ? loadBacklog(tasksPath) : null;
+    let backlog = this.loadExistingBacklog();
 
     if (options.dryRun) {
       logger.info(
         {
           existingTasks: backlog?.tasks.length ?? 0,
-          auditBranch: this.gitManager.auditBranch,
+          auditBranch: backlog?.audit_branch ?? this.gitManager.auditBranch,
           qualityGates: this.config.quality_gates.commands.map((g) => g.cmd)
         },
         "Dry-run mode: verified configuration, git preflight, and quality gates without creating branches or burning tokens"
@@ -188,273 +347,379 @@ export class Orchestrator {
         outcome: "COMPLETED",
         stopReason: "Dry-run verified",
         tasksCompleted: 0,
-        tasksFailed: 0
+        tasksFailed: 0,
+        tasksCompletedThisWave: 0,
+        auditPassesThisWave: 0
       };
     }
 
-    const auditBranch = await this.gitManager.initAuditBranch(options.resume);
-
+    this.prepareWetDir();
+    let stackOn: string | null = null;
     if (!backlog) {
-      backlog = await this.runAudit(undefined, options.selectedModel);
+      backlog = await this.newBacklog();
+      // Earlier audit work that was never merged is built upon instead of being redone from scratch
+      stackOn = await this.gitManager.findStackableAuditBranch();
+      if (stackOn) {
+        backlog.base_branch = stackOn;
+        logger.info({ stackOn }, "Unmerged audit branch found: the new audit branch continues from it");
+      }
     } else {
-      logger.info("Loaded existing backlog from tasks.json");
+      logger.info({ tasks: backlog.tasks.length, auditBranch: backlog.audit_branch }, "Loaded existing backlog from tasks.json");
+    }
+    // One audit branch per cycle, however many days its waves span
+    this.gitManager.useAuditBranch(backlog.audit_branch);
+    let auditBranch: string;
+    try {
+      auditBranch = await this.gitManager.initAuditBranch(true, stackOn ?? undefined);
+    } catch (err) {
+      if (err instanceof AuditBranchBusyError) {
+        // The user is reviewing the audit branch: come back later instead of moving it under them
+        logger.warn({ branch: err.branch, worktree: err.worktree }, "Audit branch is checked out by the user: yielding");
+        const completed = backlog.tasks.filter((t) => t.status === "completed").length;
+        return {
+          outcome: "YIELDED_TO_USER",
+          stopReason: err.message,
+          tasksCompleted: completed,
+          tasksFailed: backlog.tasks.filter((t) => t.status === "failed").length,
+          tasksCompletedThisWave: 0,
+          auditPassesThisWave: 0
+        };
+      }
+      throw err;
     }
 
-    // When resuming, reset any tasks left 'in_progress' from a previous crash/kill back to 'pending'
-    if (options.resume) {
-      let modified = false;
-      for (const t of backlog.tasks) {
-        if (t.status === "in_progress") {
-          t.status = "pending";
-          modified = true;
-          logger.info({ taskId: t.id }, "Reset interrupted task from in_progress to pending");
-        }
-      }
-      if (modified) {
-        saveBacklog(tasksPath, backlog);
+    // A previous wave that was killed leaves tasks marked in_progress: the run lock guarantees
+    // nobody else is working on them, so they go back to the queue.
+    for (const t of backlog.tasks) {
+      if (t.status === "in_progress") {
+        t.status = "pending";
+        logger.info({ taskId: t.id }, "Reset interrupted task from in_progress to pending");
       }
     }
 
-    const workers = options.workers ?? this.globalConfig.execution.max_parallel_workers ?? this.config.project.max_parallel_workers;
-    const scheduler = new DagScheduler({ maxParallelWorkers: workers });
+    // Baseline: learn which quality gates are meaningful on the untouched code
+    if (backlog.gates_baseline.length === 0 && this.qualityGatesRunner.getActiveGates().length > 0) {
+      const baselineDir = await this.gitManager.createWorktree("baseline");
+      try {
+        backlog.gates_baseline = await this.qualityGatesRunner.establishBaseline(baselineDir);
+      } finally {
+        await this.gitManager.removeWorktree("baseline");
+      }
+    } else {
+      this.qualityGatesRunner.applyBaseline(backlog.gates_baseline);
+    }
+    saveBacklog(this.tasksPath, backlog);
 
+    const workers = options.workers ?? this.config.project.max_parallel_workers ?? this.globalConfig.execution.max_parallel_workers;
+    const maxPasses = options.maxAuditPasses ?? this.globalConfig.execution.max_audit_passes_per_cycle;
+    const sessionBudget = options.maxBudget ?? this.config.limits.max_session_budget_usd;
+    const completedBefore = backlog.tasks.filter((t) => t.status === "completed").length;
+    let auditPassesThisWave = 0;
+    let consecutiveAuditFailures = 0;
+    let waveCostUsd = 0;
+
+    const activeBacklog = backlog;
     let handlingSignal = false;
     const handleSignal = async (sig: string) => {
       if (handlingSignal) return;
       handlingSignal = true;
       logger.warn({ signal: sig }, "Received shutdown signal. Gracefully stopping orchestrator...");
-      this.requestStop(`Interrupted by ${sig}`);
-      if (backlog) {
-        for (const t of backlog.tasks) {
-          if (t.status === "in_progress") {
-            t.status = "pending";
-          }
-        }
-        saveBacklog(tasksPath, backlog);
-        Reporter.saveReport(
-          {
-            auditBranch,
-            durationMs: Date.now() - startTime,
-            stopReason: this.stopReason,
-            backlog
-          },
-          wetDir
-        );
+      this.requestStop("STOPPED", `Interrupted by ${sig}`);
+      for (const t of activeBacklog.tasks) {
+        if (t.status === "in_progress") t.status = "pending";
       }
+      saveBacklog(this.tasksPath, activeBacklog);
+      Reporter.saveReport(
+        { auditBranch, durationMs: Date.now() - startTime, stopReason: this.stopReason, backlog: activeBacklog, provider: this.adapter.provider },
+        this.wetDir
+      );
       await this.gitManager.cleanupAll();
       process.exit(0);
     };
-
-    const sigintHandler = () => {
-      void handleSignal("SIGINT");
-    };
-    const sigtermHandler = () => {
-      void handleSignal("SIGTERM");
-    };
+    const sigintHandler = () => void handleSignal("SIGINT");
+    const sigtermHandler = () => void handleSignal("SIGTERM");
     process.on("SIGINT", sigintHandler);
     process.on("SIGTERM", sigtermHandler);
 
-    const recordFailureWithAnomaly = async (task: Task, reason: string): Promise<void> => {
-      task.status = "failed";
-      task.failure_reason = reason;
-      const anomaly = await this.burnProfiler.profileTask(task, backlog!.tasks);
-      this.circuitBreaker.recordFailure(task.id, reason, anomaly);
-    };
-
     const computeAvgDurationMs = (): number | undefined => {
-      const durations = backlog!.tasks
+      const durations = activeBacklog.tasks
         .filter((t) => t.status === "completed" && typeof t.metrics?.duration_ms === "number" && t.metrics.duration_ms > 0)
         .map((t) => t.metrics!.duration_ms!);
       if (durations.length === 0) return undefined;
       return Math.round(durations.reduce((sum, d) => sum + d, 0) / durations.length);
     };
 
+    /** Guards shared by audit passes and tasks. Returns false when the wave must end. */
+    const safeToContinue = async (): Promise<boolean> => {
+      if (this.stopRequested) return false;
+
+      if (options.onBeforeTaskCheck) {
+        const check = await options.onBeforeTaskCheck();
+        if (!check.allowed) {
+          if (check.resetAt) this.rateLimitReset = check.resetAt;
+          this.requestStop(check.outcome ?? inferOutcome(check.reason), check.reason ?? "Safety check halted execution");
+          logger.warn({ reason: this.stopReason }, "Halting wave before starting new work");
+          return false;
+        }
+      }
+
+      if (options.hardStopAt) {
+        const fitCheck = CycleGuard.canStartNextTask({
+          now: new Date(),
+          hardStopAt: options.hardStopAt,
+          avgTaskDurationMs: computeAvgDurationMs(),
+          minTaskReserveMinutes: this.globalConfig.schedule.min_task_reserve_minutes ?? 6
+        });
+        if (!fitCheck.allowed) {
+          this.requestStop("HARD_STOP_REACHED", fitCheck.reason ?? "HARD_STOP_PRE_RESET");
+          logger.warn({ reason: this.stopReason }, "Halting wave before starting new work");
+          return false;
+        }
+      }
+
+      if (sessionBudget > 0 && waveCostUsd >= sessionBudget) {
+        this.requestStop("BUDGET_REACHED", `Session budget reached ($${waveCostUsd.toFixed(2)} of $${sessionBudget.toFixed(2)})`);
+        return false;
+      }
+
+      if (this.circuitBreaker.isOpen()) {
+        this.requestStop("CIRCUIT_BREAKER", `Circuit Breaker OPEN: ${this.circuitBreaker.getTripReason()}`);
+        return false;
+      }
+      return true;
+    };
+
+    const executeTask = async (task: Task): Promise<TaskExecutionOutcome> => {
+      if (!(await safeToContinue())) {
+        task.status = "pending";
+        return "aborted";
+      }
+
+      const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
+      const effectiveModel = options.selectedModel ?? modelProfile.model;
+      const save = () => saveBacklog(this.tasksPath, activeBacklog);
+
+      logger.info({ taskId: task.id, provider: this.adapter.provider, model: effectiveModel }, "Executing task in isolated worktree");
+      const taskStartMs = Date.now();
+      const worktreePath = await this.gitManager.createWorktree(task.id);
+
+      const requeue = async (): Promise<TaskExecutionOutcome> => {
+        task.status = "pending";
+        task.failure_reason = null;
+        await this.gitManager.removeWorktree(task.id);
+        save();
+        return "aborted";
+      };
+
+      const fail = async (reason: string): Promise<TaskExecutionOutcome> => {
+        // Running out of time before the reset is not the task's fault either
+        if (options.hardStopAt && Date.now() >= options.hardStopAt.getTime() - 5_000) {
+          this.requestStop("HARD_STOP_REACHED", "The hard stop before the quota reset was reached while a task was running");
+          return requeue();
+        }
+        // Quota exhaustion is not the task's fault: keep it queued for the next window
+        const exhausted = await this.verifyQuotaExhaustion();
+        if (exhausted) {
+          this.requestRateLimitStop(exhausted.type, exhausted.reset);
+          return requeue();
+        }
+        task.status = "failed";
+        task.failure_reason = reason;
+        this.circuitBreaker.recordFailure(task.id, reason);
+        await this.gitManager.removeWorktree(task.id);
+        save();
+        return "failed";
+      };
+
+      try {
+        const prompt = compilePrompt("prompts/phase2-execute.md", {
+          TASK_ID: task.id,
+          TASK_TITLE: task.title,
+          TASK_CATEGORY: task.category,
+          TASK_SEVERITY: task.severity,
+          TARGET_FILES: task.target_files.join(", "),
+          TASK_DESCRIPTION: task.description,
+          ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n"),
+          QUALITY_GATES: this.qualityGatesRunner.describeGates()
+        });
+
+        const runLimits = {
+          maxTurns: this.config.limits.claude_max_turns_per_task,
+          maxBudgetUsd: this.config.limits.claude_max_budget_usd_per_task,
+          timeoutSec: this.taskTimeoutSec
+        };
+
+        const result = await this.adapter.runTask(prompt, worktreePath, {
+          ...runLimits,
+          deadlineAt: options.hardStopAt,
+          model: effectiveModel,
+          extraFlags: modelProfile.extraFlags,
+          taskId: task.id,
+          phase: "execute",
+          logFile: path.join(this.logsDir, `${task.id}-execute.log`)
+        });
+
+        if (result.observedBuckets) options.onUsageObserved?.(result.observedBuckets);
+        waveCostUsd += result.metrics?.estimatedCostUsd ?? 0;
+
+        task.metrics = {
+          provider: this.adapter.provider,
+          agent_used: this.adapter.provider,
+          fallback_triggered: false,
+          duration_ms: result.metrics?.durationMs ?? Date.now() - taskStartMs,
+          ...(result.metrics?.estimatedCostUsd !== undefined ? { estimated_cost_usd: result.metrics.estimatedCostUsd } : {})
+        };
+
+        if (result.status === "RATE_LIMITED") {
+          this.requestRateLimitStop(result.rateLimitType ?? "5h", result.rateLimitReset);
+          return requeue();
+        }
+
+        if (result.status === "BLOCKED") {
+          task.status = "skipped";
+          task.failure_reason = result.blockedReason ?? "Marked BLOCKED by agent";
+          await this.gitManager.removeWorktree(task.id);
+          save();
+          return "skipped";
+        }
+
+        const changedByAgent = await this.gitManager.listChangedFiles(worktreePath);
+        if (result.status !== "DONE") {
+          // An agent that exited cleanly and left changes behind simply forgot the completion marker:
+          // the quality gates, not the marker, decide whether the work is good.
+          const finishedWithoutMarker = result.status === "FAILED" && result.exitCode === 0 && changedByAgent.length > 0;
+          if (!finishedWithoutMarker) {
+            return await fail(result.error ?? "Execution failed");
+          }
+          logger.warn({ taskId: task.id }, "Agent finished without the completion marker; verifying its changes with the quality gates");
+        } else if (changedByAgent.length === 0) {
+          // Nothing to verify or commit: the finding was already fixed or was a false positive.
+          // That is the audit's mistake, not a malfunction, so it does not count as a failure.
+          task.status = "skipped";
+          task.failure_reason = "The agent reported the task as done without changing any file (already fixed or not a real problem)";
+          await this.gitManager.removeWorktree(task.id);
+          save();
+          return "skipped";
+        }
+
+        task.digest = result.digest ?? {
+          files_changed: [],
+          summary: "Completed without structured digest",
+          tests_added: 0,
+          risks: []
+        };
+
+        const maxRetries = this.config.limits.max_retries_per_task ?? this.globalConfig.execution.max_retries_per_task;
+        const repairOutcome = await this.qualityGatesRunner.runAutoRepairLoopWithOutcome(
+          task,
+          worktreePath,
+          this.adapter,
+          this.gitManager,
+          maxRetries,
+          "prompts/phase3-repair.md",
+          options.hardStopAt,
+          effectiveModel,
+          modelProfile.extraFlags,
+          { ...runLimits, logDir: this.logsDir }
+        );
+
+        if (repairOutcome.rateLimited) {
+          this.requestRateLimitStop(repairOutcome.rateLimitType ?? "5h", repairOutcome.rateLimitReset);
+          return requeue();
+        }
+
+        if (!repairOutcome.passed) {
+          return await fail(task.failure_reason ?? "Quality gates failed");
+        }
+
+        // The digest is what the agent claims; the worktree is what it really did
+        const changedFiles = await this.gitManager.listChangedFiles(worktreePath);
+        if (task.digest) task.digest.files_changed = changedFiles;
+
+        const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);
+        const integrated = await this.gitManager.integrateTask(task.id, sha, worktreePath, async () => {
+          const res = await this.qualityGatesRunner.runAllGates(worktreePath);
+          return res.passed;
+        });
+
+        if (!integrated) {
+          return await fail("Failed integration merge/cherry-pick onto audit branch");
+        }
+
+        task.commit_sha = (await this.gitManager.getAuditHeadSha()) ?? sha;
+        task.failure_reason = null;
+        task.metrics.duration_ms = Date.now() - taskStartMs;
+        this.circuitBreaker.recordSuccess();
+        await this.gitManager.removeWorktree(task.id);
+        save();
+        return "completed";
+      } catch (err: any) {
+        logger.error({ taskId: task.id, err }, "Unexpected error in task execution");
+        return await fail(err?.message || String(err));
+      }
+    };
+
     try {
-      await scheduler.runScheduler(backlog.tasks, async (task: Task): Promise<TaskExecutionOutcome> => {
-        if (this.stopRequested) {
-          task.status = "pending";
-          return "aborted";
+      // Alternate between executing the queue and auditing again through the next lens, until
+      // the quota window, the clock, a guard or the lack of findings ends the wave.
+      for (;;) {
+        const pending = backlog.tasks.filter((t) => t.status === "pending");
+
+        if (pending.length > 0) {
+          // A hand-edited backlog may contain a dependency loop: never let it crash the wave
+          for (const dropped of breakDependencyCycles(backlog.tasks)) {
+            logger.warn({ dropped }, "Removed a circular dependency from the backlog");
+          }
+          const scheduler = new DagScheduler({ maxParallelWorkers: workers });
+          await scheduler.runScheduler(backlog.tasks, executeTask);
+          saveBacklog(this.tasksPath, backlog);
+          if (this.stopRequested) break;
+          continue;
         }
 
-        // Check external safety callback (CycleGuard Level 1 & 3, UserActivityGuard)
-        if (options.onBeforeTaskCheck) {
-          const check = await options.onBeforeTaskCheck();
-          if (!check.allowed) {
-            this.requestStop(check.reason ?? "Safety check halted execution");
-            logger.warn({ reason: this.stopReason }, "Halting wave before task start");
-            task.status = "pending";
-            return "aborted";
-          }
+        if (backlog.audit_passes >= maxPasses) {
+          this.stopReason =
+            maxPasses === 1 ? "The only audit pass of this cycle is done" : `All ${maxPasses} audit passes of this cycle are done`;
+          break;
         }
-
-        // Check hardStopAt and CycleGuard fit check before starting a new task
-        if (options.hardStopAt) {
-          const fitCheck = CycleGuard.canStartNextTask({
-            now: new Date(),
-            hardStopAt: options.hardStopAt,
-            avgTaskDurationMs: computeAvgDurationMs(),
-            minTaskReserveMinutes: this.globalConfig.schedule.min_task_reserve_minutes ?? 6
-          });
-          if (!fitCheck.allowed) {
-            this.requestStop(fitCheck.reason ?? "HARD_STOP_PRE_RESET");
-            logger.warn({ reason: this.stopReason }, "Halting wave before task start");
-            task.status = "pending";
-            return "aborted";
-          }
+        // Give up early only after every lens had its turn and two passes in a row came back empty
+        if (backlog.audit_passes >= AUDIT_LENSES.length && backlog.empty_audit_streak >= 2) {
+          this.stopReason = "The last two audit passes found nothing left to improve";
+          break;
         }
+        if (!(await safeToContinue())) break;
 
-        // Check Quota Guard limits (for Claude provider)
-        if (this.adapter.provider === "claude") {
-          const quotaCheck = this.quotaGuard.shouldStop();
-          if (quotaCheck.stop) {
-            this.requestStop(quotaCheck.reason ?? "Quota limit reached");
-            logger.warn({ reason: this.stopReason }, "QuotaGuard safety threshold reached, halting execution");
-            task.status = "pending";
-            return "aborted";
-          }
+        const audit = await this.runAuditPass(backlog, {
+          selectedModel: options.selectedModel,
+          deadlineAt: options.hardStopAt,
+          onUsageObserved: options.onUsageObserved
+        });
+        auditPassesThisWave++;
+
+        if (audit.status === "rate_limited") {
+          this.requestRateLimitStop(audit.type, audit.reset);
+          break;
         }
-
-        // Check Circuit Breaker
-        if (this.circuitBreaker.isOpen()) {
-          this.requestStop(`Circuit Breaker OPEN: ${this.circuitBreaker.getTripReason()}`);
-          task.status = "pending";
-          return "aborted";
+        if (audit.status === "failed") {
+          consecutiveAuditFailures++;
+          logger.error({ error: audit.error }, "Audit pass failed");
+          if (consecutiveAuditFailures >= 2) {
+            this.requestStop("CIRCUIT_BREAKER", audit.error);
+            break;
+          }
+          // Count the pass so a lens that cannot be answered does not block the others
+          backlog.audit_passes += 1;
+          saveBacklog(this.tasksPath, backlog);
+          continue;
         }
-
-        const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
-        const effectiveModel = options.selectedModel ?? modelProfile.model;
-
-        logger.info({ taskId: task.id, provider: this.adapter.provider, model: effectiveModel }, "Executing task in isolated worktree");
-        const taskStartMs = Date.now();
-        const worktreePath = await this.gitManager.createWorktree(task.id);
-
-        try {
-          const prompt = compilePrompt("prompts/phase2-execute.md", {
-            TASK_ID: task.id,
-            TASK_TITLE: task.title,
-            TASK_CATEGORY: task.category,
-            TASK_SEVERITY: task.severity,
-            TARGET_FILES: task.target_files.join(", "),
-            TASK_DESCRIPTION: task.description,
-            ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n")
-          });
-
-          const result = await this.adapter.runTask(prompt, worktreePath, {
-            maxTurns: this.config.limits.claude_max_turns_per_task,
-            maxBudgetUsd: this.config.limits.claude_max_budget_usd_per_task,
-            timeoutSec: this.config.limits.agy_wall_clock_timeout_sec ?? this.globalConfig.execution.task_timeout_sec,
-            deadlineAt: options.hardStopAt,
-            model: effectiveModel,
-            extraFlags: modelProfile.extraFlags,
-            taskId: task.id,
-            phase: "execute"
-          });
-
-          const taskDurationMs = result.metrics?.durationMs ?? (Date.now() - taskStartMs);
-
-          task.metrics = {
-            provider: this.adapter.provider,
-            agent_used: this.adapter.provider,
-            fallback_triggered: false,
-            duration_ms: taskDurationMs,
-            ...(result.metrics?.estimatedCostUsd !== undefined
-              ? { estimated_cost_usd: result.metrics.estimatedCostUsd }
-              : {})
-          };
-
-          if (result.status === "RATE_LIMITED") {
-            this.rateLimitType = result.rateLimitType ?? "5h";
-            this.requestStop(`Rate limit encountered (${this.rateLimitType}): ${result.rateLimitReset ?? "wait for reset"}`);
-            task.status = "pending";
-            task.failure_reason = null;
-            await this.gitManager.removeWorktree(task.id);
-            saveBacklog(tasksPath, backlog!);
-            return "aborted";
-          }
-
-          if (result.status === "BLOCKED") {
-            task.status = "skipped";
-            task.failure_reason = result.blockedReason ?? "Marked BLOCKED by agent";
-            await this.gitManager.removeWorktree(task.id);
-            saveBacklog(tasksPath, backlog!);
-            return "skipped";
-          }
-
-          if (result.status !== "DONE") {
-            const failReason = result.error ?? "Execution failed";
-            await recordFailureWithAnomaly(task, failReason);
-            await this.gitManager.removeWorktree(task.id);
-            saveBacklog(tasksPath, backlog!);
-            return "failed";
-          }
-
-          task.digest = result.digest;
-
-          // Run Quality Gates & Auto-Repair loop
-          const maxRetries = this.config.limits.max_retries_per_task ?? this.globalConfig.execution.max_retries_per_task;
-          const repairOutcome = await this.qualityGatesRunner.runAutoRepairLoopWithOutcome(
-            task,
-            worktreePath,
-            this.adapter,
-            this.gitManager,
-            maxRetries,
-            "prompts/phase3-repair.md",
-            options.hardStopAt,
-            effectiveModel,
-            modelProfile.extraFlags
-          );
-
-          if (repairOutcome.rateLimited) {
-            this.rateLimitType = repairOutcome.rateLimitType ?? "5h";
-            this.requestStop(
-              `Rate limit encountered (${this.rateLimitType}): ${repairOutcome.rateLimitReset ?? "wait for reset"}`
-            );
-            task.status = "pending";
-            task.failure_reason = null;
-            await this.gitManager.removeWorktree(task.id);
-            saveBacklog(tasksPath, backlog!);
-            return "aborted";
-          }
-
-          if (!repairOutcome.passed) {
-            await recordFailureWithAnomaly(task, task.failure_reason ?? "Quality gates failed");
-            await this.gitManager.removeWorktree(task.id);
-            saveBacklog(tasksPath, backlog!);
-            return "failed";
-          }
-
-          // Commit and integrate onto audit branch
-          const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);
-
-          const integrated = await this.gitManager.integrateTask(task.id, sha, worktreePath, async () => {
-            const res = await this.qualityGatesRunner.runAllGates(worktreePath);
-            return res.passed;
-          });
-
-          if (integrated) {
-            const integratedSha = await this.gitManager.getAuditHeadSha();
-            task.commit_sha = integratedSha ?? sha;
-            task.metrics.duration_ms = Date.now() - taskStartMs;
-            this.circuitBreaker.recordSuccess();
-          } else {
-            await recordFailureWithAnomaly(task, "Failed integration merge/cherry-pick onto audit branch");
-          }
-
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog!);
-          return integrated ? "completed" : "failed";
-        } catch (err: any) {
-          logger.error({ taskId: task.id, err }, "Unexpected error in task execution");
-          await recordFailureWithAnomaly(task, err?.message || String(err));
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog!);
-          return "failed";
-        }
-      });
+        consecutiveAuditFailures = 0;
+      }
     } finally {
       process.off("SIGINT", sigintHandler);
       process.off("SIGTERM", sigtermHandler);
-      saveBacklog(tasksPath, backlog);
+      saveBacklog(this.tasksPath, backlog);
+      // Between waves the audit branch belongs to the user (they may check it out to review it)
+      await this.gitManager.releaseAuditHead().catch(() => {});
     }
 
     const totalCostUsd = backlog.tasks.reduce((sum, t) => sum + (t.metrics?.estimated_cost_usd ?? 0), 0);
@@ -464,42 +729,36 @@ export class Orchestrator {
         durationMs: Date.now() - startTime,
         stopReason: this.stopReason,
         backlog,
+        provider: this.adapter.provider,
         ...(totalCostUsd > 0 ? { totalCostUsd } : {})
       },
-      wetDir
+      this.wetDir
     );
-    logger.info({ reportPath }, "Session completed. Full report generated.");
+    logger.info({ reportPath, outcome: this.stopOutcome }, "Wave finished. Report generated.");
 
     const completedCount = backlog.tasks.filter((t) => t.status === "completed").length;
-    const failedCount = backlog.tasks.filter((t) => t.status === "failed").length;
-
-    let outcome: WaveRunResult["outcome"] = "COMPLETED";
-    if (this.stopReason.includes("YIELDED_TO_USER")) {
-      outcome = "YIELDED_TO_USER";
-    } else if (this.stopReason.includes("EARLY_RESET_DETECTED")) {
-      outcome = "EARLY_RESET_DETECTED";
-    } else if (this.rateLimitType === "5h" || this.stopReason.includes("5h")) {
-      outcome = "RATE_LIMITED_5H";
-    } else if (this.rateLimitType === "weekly" || this.stopReason.includes("weekly")) {
-      outcome = "RATE_LIMITED_WEEKLY";
-    } else if (this.stopReason.includes("HARD_STOP")) {
-      outcome = "HARD_STOP_REACHED";
-    } else if (this.circuitBreaker.isOpen()) {
-      outcome = "CIRCUIT_BREAKER";
-    } else if (this.stopRequested) {
-      outcome = "STOPPED";
-    }
-
     return {
-      outcome,
+      outcome: this.stopOutcome,
       stopReason: this.stopReason,
       tasksCompleted: completedCount,
-      tasksFailed: failedCount,
-      reportPath
+      tasksFailed: backlog.tasks.filter((t) => t.status === "failed").length,
+      tasksCompletedThisWave: completedCount - completedBefore,
+      auditPassesThisWave,
+      reportPath,
+      rateLimitReset: this.rateLimitReset
     };
   }
 
-  public async run(options: OrchestratorRunOptions = {}): Promise<void> {
-    await this.runWave(options);
+  public async run(options: OrchestratorRunOptions = {}): Promise<WaveRunResult> {
+    return this.runWave(options);
   }
+}
+
+/** Maps a guard's textual reason to a wave outcome (for guards that do not set one explicitly). */
+function inferOutcome(reason?: string): WaveOutcome {
+  const r = reason ?? "";
+  if (r.includes("YIELDED_TO_USER")) return "YIELDED_TO_USER";
+  if (r.includes("EARLY_RESET_DETECTED")) return "EARLY_RESET_DETECTED";
+  if (r.includes("HARD_STOP")) return "HARD_STOP_REACHED";
+  return "STOPPED";
 }

@@ -1,273 +1,357 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
-import { execa } from "execa";
-import { runWatchTick } from "../src/scheduler/watcher.js";
-import {
-  armProject,
-  saveGlobalConfig,
-  loadGlobalConfig,
-  loadMachineState,
-  updateActiveProject
-} from "../src/config/global-store.js";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MachineStateSchema, type MachineState } from "../src/config/schema.js";
 import { loadBacklog } from "../src/config/loader.js";
+import {
+  fakeProviderConfig,
+  git,
+  initRepo,
+  mockSystemTools,
+  rawTask,
+  readFakeState,
+  removeDir,
+  runWet,
+  startWet,
+  waitFor,
+  writeFakeState,
+  writeGlobalConfig,
+  type FakeProviderState,
+  type SystemTools,
+  type WetRunOptions,
+  type WetRunResult
+} from "./helpers.js";
 
-describe("E2E Pipeline (Audit -> RateLimit Pause -> Auto-Repair Resume -> Cycle Renewal)", () => {
-  let tmpHome: string;
-  let origHome: string | undefined;
-  let tmpRepo: string;
-  let stateDir: string;
+const HOUR = 3600_000;
+
+/**
+ * The whole product seen from outside: the real command line, started again and again the way the
+ * systemd timer does, against a scripted provider with a quota that runs out, in a repository
+ * whose developer has work in progress.
+ */
+describe("end to end through the command line", () => {
+  let sandbox: string;
+  let wetHome: string;
+  let stateFile: string;
+  let tools: SystemTools;
+  let repo: string;
+
+  const options = (): WetRunOptions => ({
+    cwd: repo,
+    wetHome,
+    home: path.join(sandbox, "home"),
+    binDirs: [tools.binDir],
+    env: { FAKE_PROVIDER_STATE: stateFile },
+    timeoutMs: 90_000
+  });
+  const wet = (...args: string[]): Promise<WetRunResult> => runWet(args, options());
+  const tick = (): Promise<WetRunResult> => wet("watch", "--ignore-activity");
+  const machineState = (): MachineState => MachineStateSchema.parse(JSON.parse(fs.readFileSync(path.join(wetHome, "state.json"), "utf-8")));
+  const project = () => machineState().activeProject!;
+  const fake = (): FakeProviderState => readFakeState(stateFile);
+  const patchFake = (fields: Partial<FakeProviderState>) => fs.writeFileSync(stateFile, JSON.stringify({ ...fake(), ...fields }, null, 2));
+  const backlog = () => loadBacklog(path.join(repo, ".wet", "tasks.json"))!;
+  const statuses = () => backlog().tasks.map((t) => t.status);
+  const tasks = (...items: Array<[string, string]>) => items.map(([title, file], i) => rawTask(title, [file], { id: `X-${i}` }));
+  const minutesFromNow = (iso: string | null | undefined) => (new Date(iso!).getTime() - Date.now()) / 60_000;
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** Waits until the scripted provider has started working on a task and returns that run */
+  const taskStarted = (taskId: string) =>
+    waitFor(() => (fake().runs ?? []).find((r) => r.mode === "exec" && r.taskId === taskId), `${taskId} to start`, 60_000);
+
+  /** The developer's side of the repository: branch, commit, uncommitted work */
+  const developerView = async () => ({
+    branch: await git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+    head: await git(repo, "rev-parse", "HEAD"),
+    main: await git(repo, "rev-parse", "main"),
+    status: await git(repo, "status", "--porcelain"),
+    stash: await git(repo, "stash", "list"),
+    app: fs.readFileSync(path.join(repo, "src", "app.js"), "utf-8"),
+    notes: fs.readFileSync(path.join(repo, "notes.txt"), "utf-8")
+  });
 
   beforeEach(async () => {
-    origHome = process.env.HOME;
-    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "wet-e2e-home-"));
-    process.env.HOME = tmpHome;
+    sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wet-e2e-")));
+    wetHome = path.join(sandbox, "wet-home");
+    fs.mkdirSync(path.join(sandbox, "home"), { recursive: true });
+    stateFile = path.join(sandbox, "fake-provider.json");
+    tools = mockSystemTools(sandbox);
+    writeGlobalConfig(wetHome, fakeProviderConfig());
+    writeFakeState(stateFile);
 
-    stateDir = path.join(tmpHome, "mock-state");
-    fs.mkdirSync(stateDir, { recursive: true });
-
-    tmpRepo = path.join(tmpHome, "e2e-repo");
-    fs.mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
-
-    await execa("git", ["init", "-b", "main"], { cwd: tmpRepo });
-    await execa("git", ["config", "user.name", "Test User"], { cwd: tmpRepo });
-    await execa("git", ["config", "user.email", "test@user.com"], { cwd: tmpRepo });
-
-    fs.writeFileSync(
-      path.join(tmpRepo, "src", "math.ts"),
-      "export function add(a, b) { return a - b; }\n",
-      "utf-8"
-    );
-    fs.writeFileSync(
-      path.join(tmpRepo, "package.json"),
-      JSON.stringify({
-        name: "e2e-sample",
-        scripts: {
-          test: "node -e \"const fs=require('fs'); process.exit(fs.readFileSync('src/math.ts','utf8').includes('a + b')?0:1)\""
-        }
-      }),
-      "utf-8"
-    );
-
-    await execa("git", ["add", "."], { cwd: tmpRepo });
-    await execa("git", ["commit", "-m", "initial commit on main"], { cwd: tmpRepo });
-
-    // Switch repoRoot to user feature branch with dirty WIP edits
-    await execa("git", ["checkout", "-b", "feature/user-wip"], { cwd: tmpRepo });
-    const wipFile = path.join(tmpRepo, "user-wip.txt");
-    fs.writeFileSync(wipFile, "UNCOMMITTED HUMAN WORK - NEVER TOUCH\n", "utf-8");
-
-    // Backdate files by 2h so UserActivityGuard sees idle repo
-    const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
-    fs.utimesSync(path.join(tmpRepo, "src", "math.ts"), twoHoursAgo, twoHoursAgo);
-    fs.utimesSync(path.join(tmpRepo, "package.json"), twoHoursAgo, twoHoursAgo);
-    fs.utimesSync(wipFile, twoHoursAgo, twoHoursAgo);
+    // A developer in the middle of something: a feature branch, an edited file, an untracked one
+    repo = await initRepo("wet-e2e-repo-");
+    await git(repo, "checkout", "-q", "-b", "feature/user-wip");
+    fs.writeFileSync(path.join(repo, "src", "feature.js"), "exports.feature = true;\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-q", "-m", "wip: feature");
+    fs.appendFileSync(path.join(repo, "src", "app.js"), "// UNCOMMITTED HUMAN WORK - NEVER TOUCH\n");
+    fs.writeFileSync(path.join(repo, "notes.txt"), "remember to call the dentist\n");
   });
 
-  afterEach(async () => {
-    process.env.HOME = origHome;
-    await execa("git", ["worktree", "prune"], { cwd: tmpRepo }).catch(() => {});
-    if (fs.existsSync(tmpHome)) {
-      fs.rmSync(tmpHome, { recursive: true, force: true });
-    }
+  afterEach(() => {
+    removeDir(sandbox);
+    removeDir(repo);
   });
 
-  it("executes full multi-wave E2E lifecycle cleanly while maintaining Zero-Touch Git", async () => {
-    const mockAi = path.join(tmpHome, "mock-ai.sh");
-    const usageScript = path.join(tmpHome, "mock-usage.sh");
+  it(
+    "uses up a quota cycle over several timer ticks and leaves the developer's checkout alone",
+    async () => {
+      const before = await developerView();
+      expect(before.status).toBe("M src/app.js\n?? notes.txt");
 
-    const modeFile = path.join(stateDir, "mode.txt");
-    const usageFile = path.join(stateDir, "usage.txt");
-    const callLog = path.join(stateDir, "calls.log");
+      expect((await wet("arm")).exitCode).toBe(0);
+      writeFakeState(stateFile, {
+        weeklyUsedPct: 80,
+        weeklyResetAtMs: Date.now() + 4 * HOUR,
+        subUsedPct: 0,
+        subResetAtMs: Date.now() + 1 * HOUR,
+        burn: { weekly: 4, sub: 30 },
+        audits: [
+          {
+            tasks: tasks(["Tidy util", "src/util.js"], ["Change add", "src/math.js"], ["Tidy app", "src/app.js"]),
+            suggestions: [{ title: "Rename the package", area: "dx", impact: "low", rationale: "The name says nothing.", proposal: "Call it calc-kit." }]
+          }
+        ],
+        // The second task breaks the test suite: the gate catches it and the agent repairs it
+        behaviors: { "Change add": "break-tests" }
+      });
 
-    // Helper script outputting dynamic usage probe lines
-    fs.writeFileSync(
-      usageScript,
-      `#!/bin/bash
-cat "${usageFile}"
-`,
-      { mode: 0o755 }
-    );
+      // --- Tick 1: audit, two tasks (one repaired), then the 5-hour window is used up
+      const wave1 = await tick();
+      expect(wave1.exitCode).toBe(0);
+      expect(wave1.stdout).toMatch(/^RATE_LIMITED_5H: /);
+      expect(fake().runs!.map((r) => (r.result ? r.result : `${r.mode}${r.taskId ? ` ${r.taskId}` : ""}`))).toEqual([
+        "audit",
+        "exec T-001",
+        "exec T-002",
+        "repair T-002",
+        "rate_limited"
+      ]);
+      expect(statuses()).toEqual(["completed", "completed", "pending"]);
+      expect(backlog().tasks[1]!.retries).toBe(1);
+      expect(project()).toMatchObject({ status: "waiting_window_reset", auditPassCount: 1, lastRunError: null, breakerTrips: 0 });
+      expect(minutesFromNow(project().nextWakeAt)).toBeGreaterThan(55);
+      expect(minutesFromNow(project().nextWakeAt)).toBeLessThan(64);
+      const branch = project().auditBranch!;
+      expect(branch).toMatch(/^ai-weekend-audit-\d{8}$/);
+      expect(wave1.stderr).toContain("Quality gate failed");
+      expect(await developerView()).toEqual(before);
 
-    // Stateful mock AI CLI handling audit, execute (rate-limit or broken code), and repair
-    fs.writeFileSync(
-      mockAi,
-      `#!/bin/bash
-MODE="$1"
-echo "CALL:$MODE:$(pwd)" >> "${callLog}"
+      // --- Tick 2: the window is still locked, nothing is attempted
+      const waiting = await tick();
+      expect(waiting.stdout).toMatch(/^WAIT_WINDOW_UNLOCK: /);
+      expect(fake().runs).toHaveLength(5);
+      expect((await wet("status")).stdout).toContain("waiting for the rolling window to reset");
 
-if [[ "$MODE" == "audit" ]]; then
-  AUDIT_CNT_FILE="${stateDir}/audit-count.txt"
-  CNT=0
-  if [ -f "$AUDIT_CNT_FILE" ]; then CNT=$(cat "$AUDIT_CNT_FILE"); fi
-  CNT=$((CNT + 1))
-  echo "$CNT" > "$AUDIT_CNT_FILE"
+      // --- The window rolls over. Tick 3 finishes the queue and runs into the weekly limit
+      patchFake({ subResetAtMs: Date.now() - 1000 });
+      const wave2 = await tick();
+      expect(wave2.exitCode).toBe(0);
+      expect(wave2.stdout).toMatch(/^RATE_LIMITED_WEEKLY: /);
+      expect(statuses()).toEqual(["completed", "completed", "completed"]);
+      expect(fake().weeklyUsedPct).toBe(100);
+      expect(project()).toMatchObject({ status: "completed_cycle", auditBranch: branch, nextWakeAt: null });
 
-  cat <<'EOF'
-<WET_BACKLOG_JSON>
-{
-  "generated_at": "2026-12-07T10:00:00.000Z",
-  "base_branch": "main",
-  "audit_branch": "ai-weekend-audit-e2e",
-  "tasks": [
-    {
-      "id": "T-001",
-      "title": "Fix add function implementation",
-      "category": "bug",
-      "severity": "critical",
-      "assigned_agent": "custom",
-      "target_files": ["src/math.ts"],
-      "depends_on": [],
-      "description": "Replace subtraction with addition inside src/math.ts",
-      "acceptance_criteria": ["add(a, b) returns a + b"],
-      "estimated_complexity": "small"
-    }
-  ]
-}
-</WET_BACKLOG_JSON>
-<WET_EXIT_SIGNAL status="DONE"/>
-EOF
-  exit 0
-fi
+      // --- Tick 4: nothing left to do in this cycle, and nothing is spent finding that out
+      const runsSoFar = fake().runs!.length;
+      const done = await tick();
+      expect(done.stdout).toMatch(/^CYCLE_COMPLETED: /);
+      expect(fake().runs).toHaveLength(runsSoFar);
 
-# Phase 2 / 3 execution depends on mock state mode
-CUR_MODE=$(cat "${modeFile}")
-if [[ "$CUR_MODE" == "hit_rate_limit" ]]; then
-  echo "Error 429: 5-hour quota exceeded. Resets in 2 hours." >&2
-  exit 1
-elif [[ "$CUR_MODE" == "fail_then_repair" ]]; then
-  # On first attempt (Phase 2), write broken file so gate fails and repair is invoked
-  if grep -q "a - b" src/math.ts; then
-    echo "export function add(a, b) { return a * b; }" > src/math.ts
-    echo "broken_once" > "${modeFile}"
-    echo '<WET_DIGEST>{"files_changed":["src/math.ts"],"summary":"Attempted fix","tests_added":0,"risks":[]}</WET_DIGEST>'
-    echo '<WET_EXIT_SIGNAL status="DONE"/>'
-    exit 0
-  fi
-fi
+      // --- What the developer finds in the morning
+      const status = await wet("status");
+      expect(status.stdout).toContain(`Scheduled Project: ${path.basename(repo)} — done for this cycle`);
+      expect(status.stdout).toContain("Tasks: 3 total · 3 completed · 0 pending · 0 failed · 0 skipped");
+      expect(status.stdout).toContain(`Audit Branch: ${branch} (1 audit pass(es))`);
 
-# Repair (or clean execute on cycle 2): write valid fix
-echo "export function add(a, b) { return a + b; }" > src/math.ts
-echo '<WET_DIGEST>{"files_changed":["src/math.ts"],"summary":"Fixed addition operator","tests_added":1,"risks":[]}</WET_DIGEST>'
-echo '<WET_EXIT_SIGNAL status="DONE"/>'
-exit 0
-`,
-      { mode: 0o755 }
-    );
+      // Three commits on the audit branch, started from main (not from the feature branch)
+      expect((await git(repo, "log", "--format=%s", `main..${branch}`)).split("\n")).toEqual([
+        "audit(bug): Tidy app [T-003]",
+        "audit(bug): Change add [T-002]",
+        "audit(bug): Tidy util [T-001]"
+      ]);
+      expect(await git(repo, "merge-base", "main", branch)).toBe(before.main);
+      // The repaired change is what was committed, and the project's tests pass on the branch
+      expect(await git(repo, "show", `${branch}:src/math.js`)).toContain("repaired by fake provider");
+      expect(await git(repo, "show", `${branch}:src/app.js`)).not.toContain("UNCOMMITTED HUMAN WORK");
+      expect(await git(repo, "ls-tree", "-r", "--name-only", branch)).not.toContain("feature.js");
 
-    // Configure global config with quiet_hours disabled (or always active) and active custom provider
-    const cfg = loadGlobalConfig();
-    saveGlobalConfig({
-      ...cfg,
-      provider: "custom",
-      schedule: {
-        ...cfg.schedule,
-        auto_detect_reset: false,
-        fallback_schedule_confirmed: false,
-        window_hours: 5,
-        wave_buffer_minutes: 15,
-        hard_stop_before_reset_minutes: 10,
-        quiet_hours: {
-          enabled: false,
-          start: "22:00",
-          end: "08:00",
-          allow_daytime_if_expiring_within_hours: 6
-        }
-      },
-      calibration: {
-        ...cfg.calibration,
-        sync_external_benchmarks: false
-      },
-      custom_provider: {
-        binary: mockAi,
-        audit_args: ["audit", "{{PROMPT}}"],
-        exec_args: ["exec", "{{PROMPT}}"],
-        usage_cmd: usageScript,
-        use_pty: false
-      }
-    });
+      const report = await wet("report");
+      expect(report.exitCode).toBe(0);
+      expect(report.stdout).toContain("**Completed Tasks:** 3 / 3");
+      expect(report.stdout).toContain("### S-001 · Rename the package");
+      expect(report.stdout).toContain("- **Proposal:** Call it calc-kit.");
+      expect(report.stdout).toContain(`git merge ${branch}`);
 
-    armProject(tmpRepo, { forceReplace: true });
+      // Not a trace in the developer's checkout
+      expect(await developerView()).toEqual(before);
+      expect((await git(repo, "worktree", "list")).split("\n")).toHaveLength(1);
+      expect(await git(repo, "branch", "--list", "wet-task-*")).toBe("");
+      expect(fs.existsSync(path.join(wetHome, "run.lock"))).toBe(false);
+      expect(machineState().activeRunPid).toBeNull();
 
-    // ─── WAVE 1: Runs Audit, then hits 5h RATE LIMIT on T-001 ───
-    fs.writeFileSync(modeFile, "hit_rate_limit", "utf-8");
-    fs.writeFileSync(
-      usageFile,
-      "5-hour limit: 20% used · Resets in 2 hours\nWeekly limit: 85% used · Resets Mon 08:00\n",
-      "utf-8"
-    );
+      // --- The quota renews: a new cycle starts by itself with a fresh backlog and schedule
+      patchFake({ weeklyUsedPct: 5, weeklyResetAtMs: Date.now() + 168 * HOUR, subUsedPct: 0, subResetAtMs: Date.now() + 5 * HOUR });
+      const nextCycle = await tick();
+      expect(nextCycle.stdout).toMatch(/^WAIT_UNTIL_START: /);
+      expect(project()).toMatchObject({ status: "armed", auditBranch: null, auditPassCount: 0, cyclePeakUsedPct: 5 });
+      expect(minutesFromNow(project().lockedCycleResetAt) / 60).toBeCloseTo(168, 0);
+      expect(fs.existsSync(path.join(repo, ".wet", "tasks.json"))).toBe(false);
+      expect(fs.readdirSync(path.join(repo, ".wet")).filter((f) => /^tasks-completed-.*\.json$/.test(f))).toHaveLength(1);
+      // The report and the branch of the finished cycle are still there to be reviewed
+      expect(fs.existsSync(path.join(repo, ".wet", `REPORT-${branch}.md`))).toBe(true);
+      expect(await git(repo, "branch", "--list", branch)).toContain(branch);
+      expect(await developerView()).toEqual(before);
+    },
+    240_000
+  );
 
-    // Ensure reset is close enough (in < 10h) by computing weekday/time or relative hours:
-    // Actually `Resets in 3 days` vs close weekly reset: let's check wave timing!
-    // Wait: if today is e.g. Mon, next Mon might be > 10h away (WAIT_UNTIL_START)!
-    // So set usage to Daily 24h cap resetting in 4 hours -> 80% used -> remaining 19% -> starts NOW!
-    fs.writeFileSync(
-      usageFile,
-      "5-hour limit: 20% used · Resets in 2 hours\nDaily limit: 60% used · Resets in 4 hours\n",
-      "utf-8"
-    );
+  it(
+    "finishes the task in progress when the user pauses, and carries on after a resume",
+    async () => {
+      const before = await developerView();
+      await wet("arm");
+      writeFakeState(stateFile, {
+        weeklyUsedPct: 50,
+        burn: { weekly: 0, sub: 0 },
+        audits: [{ tasks: tasks(["Tidy util", "src/util.js"], ["Change add", "src/math.js"], ["Tidy app", "src/app.js"]) }],
+        behaviors: { "Tidy util": "slow" },
+        slowMs: 8000
+      });
 
-    // Wait: parseUsageText parses Daily limit -> daily_24h ONLY when weeklyUsedPct is null!
-    // AND in parseUsageText, weeklyUsedPct was null, so primary = daily_24h (durationHours: 24, usedPct: 60, resetAt: +4h)!
-    // With sub_window (5h) + primary (daily 24h), remaining = 39% -> ceil(39/10) = 4 waves -> plannedStartAt in past -> START_WAVE_NOW!
-    const tick1 = await runWatchTick();
-    expect(tick1.executed).toBe(true);
-    expect(tick1.action).toBe("RATE_LIMITED_5H");
+      const wave = startWet(["watch", "--ignore-activity"], options());
+      await taskStarted("T-001");
+      expect(machineState()).toMatchObject({ activeRunPid: wave.pid, activeProject: { status: "running_wave" } });
+      expect((await wet("status")).stdout).toContain("running a wave");
 
-    const stateAfterWave1 = loadMachineState();
-    expect(stateAfterWave1.activeProject?.status).toBe("waiting_window_reset");
-    expect(stateAfterWave1.activeProject?.nextWakeAt).not.toBeNull();
+      // A second tick while the wave is running does nothing
+      const overlapping = await tick();
+      expect(overlapping.stdout).toBe(`RUNNING: PID ${wave.pid} holds run lock`);
 
-    const backlog1 = loadBacklog(path.join(tmpRepo, ".wet", "tasks.json"));
-    expect(backlog1?.tasks[0]?.status).toBe("pending");
+      const paused = await wet("pause");
+      expect(paused.stdout).toContain("✓ Paused");
+      const stopped = await wave.done;
+      expect(stopped.exitCode).toBe(0);
+      expect(stopped.stdout).toBe("STOPPED: The project was paused while the wave was running");
+      // The task that was running is finished and committed, the next ones wait
+      expect(statuses()).toEqual(["completed", "pending", "pending"]);
+      expect(project().status).toBe("paused");
+      expect(machineState().activeRunPid).toBeNull();
+      expect(fs.existsSync(path.join(wetHome, "run.lock"))).toBe(false);
+      expect((await git(repo, "worktree", "list")).split("\n")).toHaveLength(1);
 
-    // ─── WAVE 2: Resumes T-001, fails gate, auto-repairs, integrates commit ───
-    fs.writeFileSync(modeFile, "fail_then_repair", "utf-8");
-    const tick2 = await runWatchTick();
-    expect(tick2.executed).toBe(true);
-    expect(tick2.action).toBe("COMPLETED");
+      expect((await tick()).stdout).toBe("PAUSED: Project paused");
+      expect((fake().runs ?? []).filter((r) => r.mode === "exec")).toHaveLength(1);
 
-    const stateAfterWave2 = loadMachineState();
-    expect(stateAfterWave2.activeProject?.status).toBe("completed_cycle");
+      expect((await wet("resume")).stdout).toContain("✓ Resumed");
+      const resumed = await tick();
+      expect(resumed.stdout).toMatch(/^COMPLETED: /);
+      expect(statuses()).toEqual(["completed", "completed", "completed"]);
+      expect(project().status).toBe("completed_cycle");
+      expect((await git(repo, "log", "--format=%s", `main..${project().auditBranch}`)).split("\n")).toHaveLength(3);
+      expect(await developerView()).toEqual(before);
+    },
+    180_000
+  );
 
-    const backlog2 = loadBacklog(path.join(tmpRepo, ".wet", "tasks.json"));
-    expect(backlog2?.tasks[0]?.status).toBe("completed");
-    expect(backlog2?.tasks[0]?.retries).toBe(1);
-    expect(backlog2?.tasks[0]?.commit_sha).toMatch(/^[a-f0-9]{40}$/);
+  it(
+    "stops at once and cleans up when the user disarms the project",
+    async () => {
+      const before = await developerView();
+      await wet("arm");
+      writeFakeState(stateFile, {
+        weeklyUsedPct: 50,
+        burn: { weekly: 0, sub: 0 },
+        audits: [{ tasks: tasks(["Tidy util", "src/util.js"], ["Change add", "src/math.js"]) }],
+        behaviors: { "Tidy util": "slow" },
+        slowMs: 60_000
+      });
 
-    // Verify Zero-Touch Git on repoRoot!
-    const { stdout: currentBranch } = await execa("git", ["branch", "--show-current"], { cwd: tmpRepo });
-    expect(currentBranch.trim()).toBe("feature/user-wip");
-    expect(fs.readFileSync(path.join(tmpRepo, "user-wip.txt"), "utf-8")).toBe("UNCOMMITTED HUMAN WORK - NEVER TOUCH\n");
-    expect(fs.readFileSync(path.join(tmpRepo, "src", "math.ts"), "utf-8")).toContain("a - b"); // Untouched in user's branch!
+      const wave = startWet(["watch", "--ignore-activity"], options());
+      const run = await taskStarted("T-001");
+      expect(isAlive(run.pid!)).toBe(true);
+      expect(fs.existsSync(path.join(repo, ".wet", "worktrees", "T-001"))).toBe(true);
 
-    // Verify audit branch contains fixed code!
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const expectedAuditBranch = `ai-weekend-audit-${dateStr}`;
-    const { stdout: fixedContent } = await execa(
-      "git",
-      ["show", `${expectedAuditBranch}:src/math.ts`],
-      { cwd: tmpRepo }
-    );
-    expect(fixedContent.trim()).toBe("export function add(a, b) { return a + b; }");
+      const disarmed = await wet("disarm");
+      expect(disarmed.stdout).toContain(`✓ Disarmed project: ${path.basename(repo)}`);
 
-    // Verify auto-repair actually invoked runRepair
-    expect(fs.readFileSync(modeFile, "utf-8").trim()).toBe("broken_once");
+      // The wave ends within seconds, not after the minute the task would have taken
+      const startedWaiting = Date.now();
+      const stopped = await wave.done;
+      expect(Date.now() - startedWaiting).toBeLessThan(20_000);
+      expect(stopped.exitCode).toBe(0);
+      expect(stopped.stderr).toContain("Received shutdown signal");
 
-    // ─── TICK 3: Post-Reset Auto-Renewal archives old tasks.json & triggers fresh audit ───
-    updateActiveProject({
-      lockedCycleResetAt: new Date(Date.now() - 45 * 60_000).toISOString() // 45m past reset (>30m grace)
-    });
+      // The agent is gone, and so is everything it was working in
+      await waitFor(() => !isAlive(run.pid!), "the agent process to end", 10_000);
+      expect(machineState()).toMatchObject({ activeProject: null, activeRunPid: null });
+      expect(fs.existsSync(path.join(wetHome, "run.lock"))).toBe(false);
+      expect((await git(repo, "worktree", "list")).split("\n")).toHaveLength(1);
+      expect(await git(repo, "branch", "--list", "wet-task-*")).toBe("");
+      expect(fs.existsSync(path.join(repo, ".wet", "worktrees", "T-001"))).toBe(false);
+      // The interrupted task is queued again, nothing half-done was committed
+      expect(statuses()).toEqual(["pending", "pending"]);
+      expect(await git(repo, "rev-list", "--count", `main..${backlog().audit_branch}`)).toBe("0");
+      expect(await developerView()).toEqual(before);
 
-    const tick3 = await runWatchTick();
-    expect(tick3.executed).toBe(true);
+      expect((await tick()).stdout).toBe("NONE: No active project");
+    },
+    120_000
+  );
 
-    // Old backlog was archived and a second audit ran!
-    const archivedFiles = fs
-      .readdirSync(path.join(tmpRepo, ".wet"))
-      .filter((f) => f.startsWith("tasks-completed-") && f.endsWith(".json"));
-    expect(archivedFiles.length).toBe(1);
-    expect(fs.readFileSync(path.join(stateDir, "audit-count.txt"), "utf-8").trim()).toBe("2");
-  }, 20000);
+  it(
+    "picks up where it was after the wave process is killed",
+    async () => {
+      const before = await developerView();
+      await wet("arm");
+      writeFakeState(stateFile, {
+        weeklyUsedPct: 50,
+        burn: { weekly: 0, sub: 0 },
+        audits: [{ tasks: tasks(["Tidy util", "src/util.js"], ["Change add", "src/math.js"]) }],
+        behaviors: { "Tidy util": "slow" },
+        slowMs: 1500
+      });
+
+      // Power cut, OOM killer, kill -9: no chance to clean up
+      const wave = startWet(["watch", "--ignore-activity"], options());
+      const run = await taskStarted("T-001");
+      process.kill(wave.pid!, "SIGKILL");
+      await wave.done;
+      // (the orphaned agent finishes on its own, as it would outside a systemd unit)
+      await waitFor(() => !isAlive(run.pid!), "the orphaned agent to end", 20_000);
+
+      // What is left behind: a lock nobody holds, a task marked as running, its worktree
+      expect(JSON.parse(fs.readFileSync(path.join(wetHome, "run.lock"), "utf-8")).pid).toBe(wave.pid);
+      expect(machineState()).toMatchObject({ activeRunPid: wave.pid, activeProject: { status: "running_wave" } });
+      expect(statuses()).not.toContain("completed");
+      expect(fs.existsSync(path.join(repo, ".wet", "worktrees", "T-001"))).toBe(true);
+      expect(await git(repo, "branch", "--list", "wet-task-*")).toContain("wet-task-T-001");
+
+      patchFake({ behaviors: {} });
+      const recovered = await tick();
+      expect(recovered.exitCode).toBe(0);
+      expect(recovered.stdout).toMatch(/^COMPLETED: /);
+      expect(statuses()).toEqual(["completed", "completed"]);
+      expect(project().status).toBe("completed_cycle");
+      // The interrupted task was redone from a clean copy: its change is there exactly once
+      const branch = project().auditBranch!;
+      expect((await git(repo, "show", `${branch}:src/util.js`)).match(/improved by T-001/g)).toHaveLength(1);
+      expect((await git(repo, "log", "--format=%s", `main..${branch}`)).split("\n")).toHaveLength(2);
+      expect((await git(repo, "worktree", "list")).split("\n")).toHaveLength(1);
+      expect(await git(repo, "branch", "--list", "wet-task-*")).toBe("");
+      expect(fs.existsSync(path.join(wetHome, "run.lock"))).toBe(false);
+      expect(machineState().activeRunPid).toBeNull();
+      expect(await developerView()).toEqual(before);
+    },
+    180_000
+  );
 });

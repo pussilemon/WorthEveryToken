@@ -7,6 +7,9 @@ import {
   isInsideQuietHours,
   hasRecentRepoEdits,
   hasRecentAiLogWrites,
+  hasInteractiveCliProcess,
+  findProviderProcesses,
+  getTtyIdleMs,
   checkUserActivity
 } from "../src/scheduler/activity-guard.js";
 import { GlobalConfigSchema, type WetGlobalConfig } from "../src/config/schema.js";
@@ -150,13 +153,58 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
   });
 
   describe("hasRecentRepoEdits", () => {
-    it("should return false when repo is clean and idle", async () => {
-      // Fake old mtime
-      const oldTime = new Date(Date.now() - 3600_000); // 1 hour ago
-      fs.utimesSync(path.join(tmpRepo, "README.md"), oldTime, oldTime);
+    /** Makes the last commit/checkout of the test repository look `ms` old. */
+    const ageGitActivity = (ms = 3600_000) => {
+      const old = new Date(Date.now() - ms);
+      fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), old, old);
+    };
 
+    it("should return false when repo is clean and idle", async () => {
+      ageGitActivity();
       const hasEdits = await hasRecentRepoEdits(tmpRepo, 10);
       expect(hasEdits).toBe(false);
+    });
+
+    it("ignores files that Git ignores, however often they change", async () => {
+      fs.writeFileSync(path.join(tmpRepo, ".gitignore"), ".next/\n*.log\nnode_modules/\n", "utf-8");
+      await execa("git", ["add", ".gitignore"], { cwd: tmpRepo });
+      await execa("git", ["commit", "-m", "ignore build output"], { cwd: tmpRepo });
+      ageGitActivity();
+
+      // A dev server and an IDE left running overnight
+      fs.mkdirSync(path.join(tmpRepo, ".next", "cache"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, ".next", "cache", "chunk.js"), "x", "utf-8");
+      fs.writeFileSync(path.join(tmpRepo, "server.log"), "GET / 200\n", "utf-8");
+      fs.mkdirSync(path.join(tmpRepo, "node_modules", ".cache"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, "node_modules", ".cache", "state.json"), "{}", "utf-8");
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
+
+      // wet's own work area never counts either
+      fs.mkdirSync(path.join(tmpRepo, ".wet", "worktrees", "T-001"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, ".wet", "tasks.json"), "{}", "utf-8");
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
+
+      // A real source file being written does
+      fs.writeFileSync(path.join(tmpRepo, "new-feature.ts"), "export {};\n", "utf-8");
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(true);
+    });
+
+    it("notices a checkout or a pull even when no file is left modified", async () => {
+      ageGitActivity();
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
+      await execa("git", ["checkout", "-q", "-b", "feature"], { cwd: tmpRepo });
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(true);
+    });
+
+    it("is not triggered by wet's own worktrees and commits", async () => {
+      ageGitActivity();
+      const worktree = path.join(tmpRepo, ".wet", "worktrees", "T-001");
+      await execa("git", ["worktree", "add", "-q", "-b", "wet-task-T-001", worktree], { cwd: tmpRepo });
+      fs.writeFileSync(path.join(worktree, "README.md"), "# changed by the agent\n", "utf-8");
+      await execa("git", ["commit", "-qam", "audit(bug): fix"], { cwd: worktree });
+      await execa("git", ["branch", "ai-weekend-audit-20261207", "wet-task-T-001"], { cwd: tmpRepo });
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
+      expect(await hasRecentRepoEdits(path.join(os.tmpdir(), "definitely-not-a-repo-xyz"), 10)).toBe(false);
     });
 
     it("should return false when dirty uncommitted files are older than recentEditMinutes", async () => {
@@ -167,8 +215,7 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
       fs.utimesSync(dirtyFilePath, twoHoursAgo, twoHoursAgo);
 
-      // Backdate committed files too
-      fs.utimesSync(path.join(tmpRepo, "README.md"), twoHoursAgo, twoHoursAgo);
+      ageGitActivity();
 
       const hasEdits = await hasRecentRepoEdits(tmpRepo, 10);
       expect(hasEdits).toBe(false);
@@ -196,22 +243,21 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
     });
 
     it("should detect recent edits inside nested subdirectories (src/nested/deep.ts)", async () => {
-      const oldTime = new Date(Date.now() - 3600_000);
-      fs.utimesSync(path.join(tmpRepo, "README.md"), oldTime, oldTime);
-
       const nestedDir = path.join(tmpRepo, "src", "nested");
       fs.mkdirSync(nestedDir, { recursive: true });
       const deepFile = path.join(nestedDir, "deep.ts");
       fs.writeFileSync(deepFile, "export const v = 1;\n", "utf-8");
       await execa("git", ["add", "."], { cwd: tmpRepo });
       await execa("git", ["commit", "-m", "add nested file"], { cwd: tmpRepo });
-      // Explicitly backdate directory mtime (simulating editing an already-committed nested file)
-      fs.utimesSync(path.join(tmpRepo, "src"), oldTime, oldTime);
-      fs.utimesSync(nestedDir, oldTime, oldTime);
+      ageGitActivity();
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
 
+      // Editing the committed file again
+      fs.writeFileSync(deepFile, "export const v = 2;\n", "utf-8");
       expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(true);
 
-      // Once deepFile itself is old too, repo is idle
+      // ...which stops counting once the edit is old
+      const oldTime = new Date(Date.now() - 3600_000);
       fs.utimesSync(deepFile, oldTime, oldTime);
       expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
     });
@@ -288,12 +334,78 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
 
     it("should return active: false when system is idle and quiet hours satisfied", async () => {
       const oldTime = new Date(Date.now() - 3600_000);
-      fs.utimesSync(path.join(tmpRepo, "README.md"), oldTime, oldTime);
+      fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), oldTime, oldTime);
 
       const config = createTestConfig();
 
       const result = await checkUserActivity(tmpRepo, "custom", config);
       expect(result.active).toBe(false);
+    });
+
+    it("keeps out of the way during working hours unless the quota is about to expire", async () => {
+      const oldTime = new Date(Date.now() - 3600_000);
+      fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), oldTime, oldTime);
+      // Quiet hours that never include the present moment on a weekday
+      const hour = new Date().getHours();
+      const start = `${String((hour + 2) % 24).padStart(2, "0")}:00`;
+      const end = `${String((hour + 3) % 24).padStart(2, "0")}:00`;
+      const config = GlobalConfigSchema.parse({
+        provider: "custom",
+        schedule: { quiet_hours: { enabled: true, start, end, allow_daytime_if_expiring_within_hours: 6 } }
+      });
+      const weekend = [0, 6].includes(new Date().getDay());
+
+      const far = await checkUserActivity(tmpRepo, "custom", config, 48);
+      expect(far.active).toBe(!weekend);
+      if (!weekend) expect(far.reason).toBe("Outside quiet hours window");
+      // Six hours or less before the reset the quota would be lost: work anyway
+      expect((await checkUserActivity(tmpRepo, "custom", config, 3)).active).toBe(false);
+    });
+
+    it("does not take a custom provider run through a generic interpreter for the user's own session", async () => {
+      const oldTime = new Date(Date.now() - 3600_000);
+      fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), oldTime, oldTime);
+      // This very test runs inside `node`, attached to a terminal or not
+      for (const binary of [process.execPath, "/usr/bin/python3", "bash"]) {
+        expect(await hasInteractiveCliProcess("custom", binary, 15)).toBe(false);
+      }
+      expect(await hasInteractiveCliProcess("custom", undefined, 15)).toBe(false);
+    });
+  });
+
+  describe("provider process detection", () => {
+    const ps = [
+      "    PID    PPID TT       COMMAND         COMMAND",
+      "    100       1 ?        systemd         /usr/lib/systemd/systemd --user",
+      "    200     100 pts/1    claude          claude",
+      "    210     100 pts/2    node            node /usr/bin/claude --resume",
+      "    220     100 ?        claude          /opt/claude/claude --ide-helper",
+      "    300     100 pts/3    node            node /repo/dist/cli.js watch",
+      "    310     300 pts/3    claude          claude -p --model opus --output-format stream-json --verbose",
+      "    320     100 ?        claude          claude -p --output-format stream-json --verbose",
+      "    400     100 pts/4    vim             vim claude-notes.md",
+      "    500     100 pts/5    agy             agy",
+      "    600     100 pts/6    node            node /x/vitest run claude"
+    ].join("\n");
+
+    it("finds the user's own sessions of the provider CLI and nothing wet started", () => {
+      const found = findProviderProcesses(ps, "claude", 300);
+      expect(found.map((p) => [p.pid, p.tty])).toEqual([
+        [200, "pts/1"],
+        [210, "pts/2"],
+        [220, null]
+      ]);
+      expect(findProviderProcesses(ps, "agy", 1).map((p) => p.pid)).toEqual([500]);
+      expect(findProviderProcesses(ps, "codex", 1)).toEqual([]);
+      expect(findProviderProcesses("", "claude", 1)).toEqual([]);
+      // Our own children are never the user, whatever they are called
+      expect(findProviderProcesses(ps, "claude", 100)).toEqual([]);
+    });
+
+    it("measures how long a terminal has been idle", () => {
+      expect(getTtyIdleMs("definitely/not/a/tty")).toBeNull();
+      const idle = getTtyIdleMs("null");
+      expect(idle === null || idle >= 0).toBe(true);
     });
   });
 });

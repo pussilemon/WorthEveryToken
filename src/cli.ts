@@ -5,11 +5,13 @@ import fs from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 import { loadConfig, autoDetectQualityGates, loadBacklog, getWetDir } from "./config/loader.js";
-import { Orchestrator } from "./core/orchestrator.js";
+import { Orchestrator, type WaveRunResult } from "./core/orchestrator.js";
+import { runManualSession } from "./core/manual-run.js";
 import { GitManager } from "./git/git-manager.js";
-import { QuotaGuard } from "./telemetry/quota-guard.js";
 import { Reporter } from "./telemetry/reporter.js";
-import { logger } from "./utils/logger.js";
+import { logger, setConsoleLogLevel } from "./utils/logger.js";
+import { getVersion } from "./utils/version.js";
+import { resolveGitRoot, ensureWetIgnored } from "./utils/git-root.js";
 import { runInteractiveMenu } from "./ui/interactive-menu.js";
 import { runWatchTick } from "./scheduler/watcher.js";
 import {
@@ -17,14 +19,15 @@ import {
   disarmProject,
   loadGlobalConfig,
   loadMachineState,
+  getGlobalConfigPath,
   tryAcquireRunLock,
   releaseRunLock,
-  updateMachineState
+  updateMachineState,
+  updateActiveProject
 } from "./config/global-store.js";
 import { getAdapter } from "./adapters/registry.js";
 import { CalibrationEngine } from "./scheduler/calibration-engine.js";
-import { computeExecutionPlan } from "./scheduler/wave-planner.js";
-import { classifyTopology, synthesizeFallbackBuckets } from "./scheduler/quota-topology.js";
+import { assessSchedule, toLastKnownUsage } from "./scheduler/planning.js";
 import {
   installBackgroundWatcher,
   uninstallBackgroundWatcher,
@@ -32,10 +35,21 @@ import {
 } from "./scheduler/service-installer.js";
 import {
   formatWaveTimelineTable,
-  formatUsageReport
+  formatUsageReport,
+  formatTopologyLabel,
+  formatStatusLabel,
+  formatBucketLine,
+  formatTable,
+  formatWhen
 } from "./ui/formatters.js";
 
 const program = new Command();
+const VERSION = getVersion();
+
+// Quick commands print their own result and nothing else; the long-running ones (watch, run,
+// audit) narrate what they are doing. The log file receives everything in both cases.
+setConsoleLogLevel("warn");
+const narrate = (verbose?: boolean): void => setConsoleLogLevel(verbose ? "debug" : "info");
 
 function parsePositiveInt(val: string): number {
   const n = Number.parseInt(val, 10);
@@ -75,10 +89,33 @@ async function withRunLock<T>(enabled: boolean, fn: () => Promise<T>): Promise<T
   }
 }
 
+/** The repository the command applies to: the Git root of the current directory. */
+function requireRepoRoot(): string {
+  const root = resolveGitRoot(process.cwd());
+  if (!root) {
+    console.error("Error: the current directory is not inside a Git repository.");
+    process.exit(1);
+  }
+  return root;
+}
+
+function printWaveSummary(result: WaveRunResult, repoRoot: string): void {
+  const backlog = loadBacklog(path.join(getWetDir(repoRoot), "tasks.json"));
+  console.log(`\n=== Session finished: ${result.outcome} ===`);
+  console.log(`Reason:            ${result.stopReason}`);
+  console.log(`Tasks completed:   ${result.tasksCompleted} (${result.tasksCompletedThisWave} in this session)`);
+  console.log(`Tasks failed:      ${result.tasksFailed}`);
+  if (backlog) {
+    console.log(`Suggestions:       ${backlog.suggestions.length} (for your review, not applied)`);
+    console.log(`Audit branch:      ${backlog.audit_branch}`);
+  }
+  if (result.reportPath) console.log(`Report:            ${result.reportPath}`);
+}
+
 program
   .name("wet")
-  .description("WorthEveryToken (wet) v2.3.0 — Autonomous Multi-Cycle Token Burner & Quota Optimizer")
-  .version("2.3.0");
+  .description(`WorthEveryToken (wet) v${VERSION} — turns the AI subscription quota you would lose at the next reset into reviewed repository work`)
+  .version(VERSION);
 
 // 1. Interactive TUI default when no args are passed
 if (process.argv.length <= 2) {
@@ -92,10 +129,15 @@ if (process.argv.length <= 2) {
   program
     .command("watch")
     .description("Execute one background watcher tick (designed for systemd timer or cron)")
-    .action(async () => {
+    .option("--ignore-activity", "Skip the user-activity and quiet-hours guards for this tick")
+    .option("-v, --verbose", "Show debug messages")
+    .action(async (opts) => {
+      narrate(opts.verbose);
       try {
-        const result = await runWatchTick();
-        logger.info(result, "Watch tick completed");
+        const result = await runWatchTick({ ignoreActivity: Boolean(opts.ignoreActivity) });
+        logger.debug(result, "Watch tick completed");
+        console.log(`${result.action}: ${result.reason}`);
+        if (result.action === "ERROR") process.exitCode = 1;
       } catch (err: any) {
         logger.error({ err }, "Watch tick failed");
         console.error("Watch tick error:", err.message);
@@ -109,23 +151,25 @@ if (process.argv.length <= 2) {
     .description("Schedule the current repository for autonomous pre-reset wave execution")
     .option("-f, --force", "Force replace existing active project if another repository is armed")
     .action((opts) => {
-      const cwd = process.cwd();
-      const isGit = fs.existsSync(path.join(cwd, ".git"));
-      if (!isGit) {
-        console.error("Error: Current directory is not a Git repository.");
-        process.exit(1);
-      }
-
-      const res = armProject(cwd, { forceReplace: Boolean(opts.force) });
+      const root = requireRepoRoot();
+      const res = armProject(root, { forceReplace: Boolean(opts.force) });
       if (res.conflict && res.existingProject) {
         console.error(
           `Conflict: Project "${res.existingProject.repoName}" (${res.existingProject.repoPath}) is already armed.\nUse 'wet arm --force' to replace it, or run 'wet disarm' first.`
         );
         process.exit(1);
       }
+      ensureWetIgnored(root);
 
-      console.log(`✓ Successfully armed project: ${res.activeProject?.repoName ?? path.basename(cwd)}`);
-      console.log(`  Path: ${res.activeProject?.repoPath ?? cwd}`);
+      console.log(`✓ Successfully armed project: ${res.activeProject?.repoName ?? path.basename(root)}`);
+      console.log(`  Path: ${res.activeProject?.repoPath ?? root}`);
+      const gates = loadConfig(root).quality_gates.commands;
+      if (gates.length > 0) {
+        console.log(`  Quality gates: ${gates.map((g) => g.cmd).join(" · ")}`);
+      } else {
+        console.log("  Quality gates: none detected. Changes will not be verified automatically (run 'wet init' to configure them).");
+      }
+      console.log("  Run 'wet probe' to see when the first wave is planned.");
     });
 
   // wet disarm
@@ -141,66 +185,99 @@ if (process.argv.length <= 2) {
       }
     });
 
+  // wet pause / wet resume
+  program
+    .command("pause")
+    .description("Keep the armed project but stop starting waves until 'wet resume'")
+    .action(() => {
+      const project = updateActiveProject({ status: "paused", nextWakeAt: null });
+      console.log(project ? `✓ Paused: ${project.repoName}. Run 'wet resume' to continue.` : "No project is armed.");
+    });
+
+  program
+    .command("resume")
+    .description("Resume a paused project")
+    .action(() => {
+      const state = loadMachineState();
+      if (!state.activeProject) {
+        console.log("No project is armed.");
+        return;
+      }
+      if (state.activeProject.status !== "paused") {
+        console.log(`Project ${state.activeProject.repoName} is not paused (${formatStatusLabel(state.activeProject.status)}).`);
+        return;
+      }
+      updateActiveProject({ status: "armed", nextWakeAt: null });
+      console.log(`✓ Resumed: ${state.activeProject.repoName}`);
+    });
+
   // wet probe
   program
     .command("probe")
     .description("Interrogate active provider CLI for usage, reset timestamps, and computed wave plan")
-    .action(async () => {
+    .option("--json", "Print the raw assessment as JSON")
+    .action(async (opts) => {
       try {
         const globalConfig = loadGlobalConfig();
-        const projectConfig = fs.existsSync(path.join(process.cwd(), "wet.config.yaml")) ? loadConfig() : undefined;
+        const root = resolveGitRoot(process.cwd());
+        const projectConfig = root && fs.existsSync(path.join(root, "wet.config.yaml")) ? loadConfig(root) : undefined;
         const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
         const topModel = adapter.getTopModelProfile(globalConfig);
         const usage = await adapter.probeUsage();
-
-        const calibEngine = new CalibrationEngine();
-        const { rate: weeklyPctPer5hWave, source } = calibEngine.getRateForProvider(
-          globalConfig.provider,
-          globalConfig.subscription_tier
-        );
-
-        const now = new Date();
         const machineState = loadMachineState();
-        const effectiveBuckets =
-          usage.buckets.length > 0
-            ? usage.buckets
-            : synthesizeFallbackBuckets(globalConfig, now, machineState);
-        const topology = classifyTopology(effectiveBuckets);
-        const plan = computeExecutionPlan({
-          topology,
-          calibration: {
-            primaryPctPerSubWindow: weeklyPctPer5hWave
-          },
-          config: {
-            targetWeeklyBurnPct: globalConfig.schedule.target_weekly_burn_pct,
-            windowHours: globalConfig.schedule.window_hours,
-            waveBufferMinutes: globalConfig.schedule.wave_buffer_minutes,
-            hardStopBeforeResetMinutes: globalConfig.schedule.hard_stop_before_reset_minutes,
-            minTaskReserveMinutes: globalConfig.schedule.min_task_reserve_minutes,
-            quietHours: globalConfig.schedule.quiet_hours,
-            timezone: globalConfig.schedule.timezone
-          },
-          now
-        });
-
-        const displayUsage = {
-          ...usage,
-          buckets: effectiveBuckets,
-          weeklyResetAt:
-            usage.weeklyResetAt ??
-            (topology.primaryBucket?.resetAt ? new Date(topology.primaryBucket.resetAt) : null)
-        };
-
-        console.log("\n" + formatUsageReport(displayUsage));
-        console.log(`\n• Detected topology: ${topology.type}`);
-        console.log(`• Rate/window calibration: ${weeklyPctPer5hWave}% (source: ${source})`);
-        console.log(`• Detected top model: ${topModel.model}`);
-        if (plan.selectedModel) {
-          console.log(`• Selected model in cascade: ${plan.selectedModel}`);
+        const assessment = assessSchedule({ globalConfig, machineState, usage });
+        const { topology, plan } = assessment;
+        if (usage.buckets.length > 0) {
+          updateMachineState((s) => {
+            s.lastKnownUsage = toLastKnownUsage(usage);
+          });
         }
+
+        if (opts.json) {
+          console.log(
+            JSON.stringify(
+              {
+                provider: usage.provider,
+                source: usage.source,
+                quotaOrigin: assessment.bucketsOrigin,
+                note: usage.note ?? null,
+                buckets: assessment.buckets,
+                topology: topology.type,
+                ratePerWindowPct: assessment.rate,
+                rateSource: assessment.rateSource,
+                plan: {
+                  action: plan.action,
+                  summary: plan.summary,
+                  wavesNeeded: plan.wavesNeeded,
+                  remainingPct: plan.remainingPct,
+                  plannedStartAt: plan.plannedStartAt.toISOString(),
+                  hardStopAt: plan.hardStopAt.toISOString(),
+                  nextWakeAt: plan.nextWakeAt ? plan.nextWakeAt.toISOString() : null,
+                  selectedModel: plan.selectedModel ?? null
+                }
+              },
+              null,
+              2
+            )
+          );
+          return;
+        }
+
+        console.log("\n" + formatUsageReport(usage, assessment.buckets));
+        if (assessment.bucketsOrigin === "last_known") {
+          console.log("• The live probe failed: planning on the figures of the last successful probe.");
+        } else if (assessment.bucketsOrigin === "manual_schedule") {
+          console.log("• The provider does not report its quota: planning on the reset schedule you confirmed.");
+        }
+        console.log(`\n• Detected topology: ${formatTopologyLabel(topology.type)}`);
+        console.log(
+          `• One rolling window burns ~${assessment.rate}% of the cycle (${assessment.rateSource === "observed" ? `measured, ${assessment.rateSamples} sample(s)` : "preset, will be measured"})`
+        );
+        console.log(`• Model: ${plan.selectedModel ?? topModel.model}${topModel.effort ? ` (effort: ${topModel.effort})` : ""}`);
         if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
           console.log(`\n⚠️  FAIL-CLOSED ACTIVE: ${plan.summary}`);
-          console.log("   No tokens will be burned until the reset timestamp is authoritatively known.\n");
+          console.log("   No tokens will be burned until the reset timestamp is authoritatively known.");
+          console.log("   Run 'wet' → Settings → Configure manual weekly reset fallback to confirm your reset day.\n");
         } else {
           console.log("\n" + formatWaveTimelineTable(plan) + "\n");
         }
@@ -237,81 +314,93 @@ if (process.argv.length <= 2) {
   // wet init
   program
     .command("init")
-    .description("Initialize WorthEveryToken configuration and auto-detect project quality gates")
-    .action(() => {
-      const root = process.cwd();
+    .description("Write a wet.config.yaml for this repository with the quality gates that were detected")
+    .option("-f, --force", "Overwrite an existing wet.config.yaml")
+    .action((opts) => {
+      const root = requireRepoRoot();
       const configPath = path.join(root, "wet.config.yaml");
+      if (fs.existsSync(configPath) && !opts.force) {
+        console.error(`wet.config.yaml already exists in ${root}. Use 'wet init --force' to overwrite it.`);
+        process.exit(1);
+      }
 
       const gates = autoDetectQualityGates(root);
-      logger.info({ gates }, "Auto-detected quality gates");
-
-      const sampleConfig = {
-        project: {
-          root: ".",
-          base_branch: "main",
-          audit_branch_prefix: "ai-weekend-audit",
-          worktree_dir: ".wet/worktrees",
-          max_parallel_workers: 1
-        },
-        limits: {
-          max_total_tasks: 25,
-          max_retries_per_task: 3,
-          max_consecutive_failures: 3,
-          claude_max_turns_per_task: 18,
-          claude_max_budget_usd_per_task: 2.5,
-          claude_max_session_budget_usd: 25.0,
-          stop_at_five_hour_quota_pct: 90,
-          stop_at_weekly_quota_pct: 95,
-          agy_wall_clock_timeout_sec: 180,
-          agy_silence_watchdog_sec: 60
-        },
+      const header = [
+        "# WorthEveryToken project configuration.",
+        "# Every key is optional: machine-wide defaults live in ~/.wet/config.yaml.",
+        "#",
+        "# quality_gates.commands are the checks every change must pass before it is committed",
+        "# to the audit branch. Gates that fail on the untouched code are switched off automatically.",
+        ""
+      ].join("\n");
+      const body = yaml.stringify({
+        project: { base_branch: "auto", audit_branch_prefix: "ai-weekend-audit" },
         quality_gates: {
-          auto_detect: false,
+          auto_detect: gates.length === 0,
           commands: gates,
-          gate_timeout_sec: 120
+          gate_timeout_sec: 900
         }
-      };
+      });
+      const footer = [
+        "",
+        "# Optional per-project limits (defaults come from ~/.wet/config.yaml):",
+        "# limits:",
+        "#   max_total_tasks: 25          # tasks per audit pass",
+        "#   task_timeout_sec: 1800       # wall clock for one task",
+        "#   max_retries_per_task: 3      # repair attempts when a gate fails",
+        "#   claude_max_turns_per_task: 80",
+        ""
+      ].join("\n");
 
-      fs.writeFileSync(configPath, yaml.stringify(sampleConfig), "utf-8");
-      logger.info({ configPath }, "Generated wet.config.yaml");
+      fs.writeFileSync(configPath, header + body + footer, "utf-8");
+      ensureWetIgnored(root);
 
-      const gitignorePath = path.join(root, ".gitignore");
-      let gitignore = "";
-      if (fs.existsSync(gitignorePath)) {
-        gitignore = fs.readFileSync(gitignorePath, "utf-8");
+      console.log(`✓ Wrote ${configPath}`);
+      if (gates.length > 0) {
+        for (const g of gates) console.log(`  gate ${g.name}: ${g.cmd}`);
+      } else {
+        console.log("  No toolchain detected: add your checks under quality_gates.commands, otherwise changes are not verified.");
       }
-      if (!gitignore.includes(".wet")) {
-        fs.appendFileSync(gitignorePath, "\n.wet/\n", "utf-8");
-        logger.info("Added .wet/ to .gitignore");
-      }
-
-      console.log("✓ Successfully initialized WorthEveryToken (wet) configuration.");
     });
 
   // wet audit
   program
     .command("audit")
-    .description("Run Phase 1 read-only codebase audit and generate backlog")
+    .description("Run one read-only audit pass and add its findings to the backlog (no code is changed)")
     .option("--max-tasks <number>", "Maximum number of audit tasks to generate", parsePositiveInt)
+    .option("-v, --verbose", "Show debug messages")
     .action(async (opts) => {
+      narrate(opts.verbose);
       try {
+        const root = requireRepoRoot();
         await withRunLock(true, async () => {
-          const config = loadConfig();
+          const config = loadConfig(root);
           const globalConfig = loadGlobalConfig();
           const adapter = getAdapter(globalConfig.provider, globalConfig, config);
           const orchestrator = new Orchestrator(config, adapter, globalConfig);
           const backlog = await orchestrator.runAudit(opts.maxTasks);
 
-          console.log("\n--- Generated Backlog ---");
-          console.table(
-            backlog.tasks.map((t) => ({
-              ID: t.id,
-              Severity: t.severity,
-              Category: t.category,
-              Provider: adapter.provider,
-              Title: t.title
-            }))
-          );
+          console.log(`\n--- Backlog after audit pass ${backlog.audit_passes} ---`);
+          if (backlog.tasks.length > 0) {
+            console.log(
+              formatTable(
+                backlog.tasks.map((t) => ({
+                  ID: t.id,
+                  Status: t.status,
+                  Severity: t.severity,
+                  Category: t.category,
+                  Title: t.title
+                }))
+              )
+            );
+          } else {
+            console.log("No executable task found.");
+          }
+          if (backlog.suggestions.length > 0) {
+            console.log("\n--- Suggestions (need your decision, never applied automatically) ---");
+            console.log(formatTable(backlog.suggestions.map((s) => ({ ID: s.id, Impact: s.impact, Area: s.area, Title: s.title }))));
+          }
+          console.log("\nRun 'wet run' to execute the tasks, 'wet report' for the full write-up.");
         });
       } catch (err: any) {
         console.error("Audit failed:", err.message);
@@ -322,28 +411,38 @@ if (process.argv.length <= 2) {
   // wet run
   program
     .command("run")
-    .description("Execute autonomous audit and fix pipeline")
-    .option("--dry-run", "Verify plan without executing tasks in worktrees")
+    .description("Run a session now: audit, fix, verify and commit on the audit branch")
+    .option("--dry-run", "Verify configuration, repository and quality gates without spending tokens")
     .option("--workers <number>", "Number of parallel workers", parsePositiveInt)
-    .option("--max-budget <usd>", "Max budget in USD", parseNonNegativeFloat)
-    .option("--resume", "Resume existing session from .wet/tasks.json")
+    .option("--max-budget <usd>", "Stop when the notional cost reported by the provider reaches this amount", parseNonNegativeFloat)
+    .option("--max-passes <number>", "Upper bound of audit passes for this cycle", parsePositiveInt)
+    .option("--model <name>", "Model to use for this session")
+    .option("--resume", "Accepted for compatibility: an existing backlog is always resumed")
+    .option("-v, --verbose", "Show debug messages")
     .action(async (opts) => {
+      if (!opts.dryRun || opts.verbose) narrate(opts.verbose);
       try {
+        const root = requireRepoRoot();
         await withRunLock(!opts.dryRun, async () => {
-          const config = loadConfig();
-          if (opts.maxBudget !== undefined) {
-            config.limits.claude_max_session_budget_usd = opts.maxBudget;
-          }
-          const globalConfig = loadGlobalConfig();
-          const adapter = getAdapter(globalConfig.provider, globalConfig, config);
-          const orchestrator = new Orchestrator(config, adapter, globalConfig);
-
-          await orchestrator.run({
+          ensureWetIgnored(root);
+          const result = await runManualSession(root, {
             dryRun: opts.dryRun,
             workers: opts.workers,
             maxBudget: opts.maxBudget,
-            resume: opts.resume
+            maxAuditPasses: opts.maxPasses,
+            model: opts.model
           });
+          if (opts.dryRun) {
+            const config = loadConfig(root);
+            console.log("✓ Dry run: configuration and repository are ready.");
+            console.log(
+              config.quality_gates.commands.length > 0
+                ? `  Quality gates: ${config.quality_gates.commands.map((g) => g.cmd).join(" · ")}`
+                : "  Quality gates: none (changes would not be verified automatically)"
+            );
+            return;
+          }
+          printWaveSummary(result, root);
         });
       } catch (err: any) {
         console.error("Execution error:", err.message);
@@ -354,70 +453,67 @@ if (process.argv.length <= 2) {
   // wet status
   program
     .command("status")
-    .description("Show backlog status, telemetry burn-rate, and circuit breaker")
-    .action(() => {
-      const config = loadConfig();
+    .description("Show the schedule, the last known quota and the backlog (no provider call)")
+    .action(async () => {
       const globalConfig = loadGlobalConfig();
       const machineState = loadMachineState();
-      const wetDir = getWetDir(config.project.root);
-      const tasksPath = path.join(wetDir, "tasks.json");
-      const backlog = loadBacklog(tasksPath);
+      const project = machineState.activeProject;
+      const watcher = await getWatcherStatus();
 
-      console.log("\n=== WorthEveryToken (wet) Status ===");
-      console.log(`Active Provider: ${globalConfig.provider}`);
-      if (machineState.activeProject) {
-        console.log(`Scheduled Project: ${machineState.activeProject.repoName} (${machineState.activeProject.status})`);
-        if (machineState.activeProject.nextWakeAt) {
-          console.log(`Next Wakeup: ${new Date(machineState.activeProject.nextWakeAt).toLocaleString()}`);
-        }
+      console.log(`\n=== WorthEveryToken (wet) v${VERSION} Status ===`);
+      console.log(`Active Provider: ${globalConfig.provider} (model: ${globalConfig.model_override}, effort: ${globalConfig.reasoning_effort})`);
+      console.log(`Background Watcher: ${watcher.details}`);
+      if (project) {
+        console.log(`Scheduled Project: ${project.repoName} — ${formatStatusLabel(project.status)}`);
+        console.log(`  Path: ${project.repoPath}`);
+        if (project.auditBranch) console.log(`  Audit Branch: ${project.auditBranch} (${project.auditPassCount} audit pass(es))`);
+        if (project.lockedCycleResetAt) console.log(`  Cycle Resets: ${formatWhen(new Date(project.lockedCycleResetAt))}`);
+        if (project.nextWakeAt) console.log(`  Next Wakeup: ${formatWhen(new Date(project.nextWakeAt))}`);
+        if (project.lastTickAt) console.log(`  Last Check: ${formatWhen(new Date(project.lastTickAt))}${project.lastOutcome ? ` → ${project.lastOutcome}` : ""}`);
+        if (project.lastRunError) console.log(`  Last Error: ${project.lastRunError}`);
       } else {
-        console.log("Scheduled Project: None");
+        console.log("Scheduled Project: None (run 'wet arm' inside a repository)");
       }
 
-      if (!backlog) {
-        console.log(`No active backlog found at ${tasksPath}. Run 'wet audit' or 'wet run' first.`);
+      console.log("\n=== Quota & Schedule ===");
+      const last = machineState.lastKnownUsage;
+      if (last && last.buckets.length > 0) {
+        console.log(`Last read ${formatWhen(new Date(last.probedAt))} (source: ${last.source}):`);
+        for (const b of last.buckets) console.log(`  - ${formatBucketLine(b)}`);
       } else {
-        const summary = {
-          total: backlog.tasks.length,
-          pending: backlog.tasks.filter((t) => t.status === "pending").length,
-          in_progress: backlog.tasks.filter((t) => t.status === "in_progress").length,
-          completed: backlog.tasks.filter((t) => t.status === "completed").length,
-          failed: backlog.tasks.filter((t) => t.status === "failed").length,
-          skipped: backlog.tasks.filter((t) => t.status === "skipped").length
-        };
-        console.table([summary]);
-      }
-
-      if (globalConfig.provider === "claude") {
-        const quotaGuard = new QuotaGuard(
-          {
-            claudeMaxSessionBudgetUsd: config.limits.claude_max_session_budget_usd,
-            stopAtFiveHourQuotaPct: config.limits.stop_at_five_hour_quota_pct,
-            stopAtWeeklyQuotaPct: config.limits.stop_at_weekly_quota_pct
-          },
-          path.join(wetDir, "quota-state.json")
-        );
-
-        const usage = quotaGuard.scanLogs();
-        console.log("\n=== Claude Code JSONL Telemetry ===");
-        console.log(`- Session Cost: $${usage.sessionCostUsd.toFixed(2)} USD (Budget: $${config.limits.claude_max_session_budget_usd.toFixed(2)})`);
-        console.log(`- 5-Hour Window Cost: $${usage.cost5hUsd.toFixed(2)} USD (${usage.tokens5h} tokens)`);
-        console.log(`- 7-Day Window Cost: $${usage.cost7dUsd.toFixed(2)} USD (${usage.tokens7d} tokens)`);
-      } else {
-        console.log("\n=== Quota & Schedule Status ===");
-        if (machineState.lastKnownUsage?.weeklyUsedPct !== null && machineState.lastKnownUsage?.weeklyUsedPct !== undefined) {
-          console.log(`- Last Known Usage: ${machineState.lastKnownUsage.weeklyUsedPct}% (source: ${machineState.lastKnownUsage.source})`);
-        } else {
-          console.log(`- Live Quota Telemetry: Not exposed directly by '${globalConfig.provider}' CLI`);
-        }
+        console.log(`Live quota: not reported by '${globalConfig.provider}'${last?.note ? ` (${last.note})` : ""}. Run 'wet probe' to retry.`);
         console.log(
-          `- Fallback Reset Schedule: ${
+          `Reset schedule: ${
             globalConfig.schedule.fallback_schedule_confirmed || !globalConfig.schedule.auto_detect_reset
               ? `${globalConfig.schedule.fallback_weekly_reset_day.toUpperCase()} at ${globalConfig.schedule.fallback_weekly_reset_time} (${globalConfig.schedule.timezone})`
               : "Unconfirmed (Fail-Closed active; configure in 'wet' -> Settings)"
           }`
         );
       }
+      // Same plan the scheduler assumes: the configured tier, else the one the provider reported
+      const tier = globalConfig.subscription_tier !== "auto" ? globalConfig.subscription_tier : (last?.plan ?? "auto");
+      const rate = new CalibrationEngine().getRateForProvider(globalConfig.provider, tier);
+      console.log(
+        `Burn rate: ~${rate.rate}% of the cycle per rolling window (${rate.source === "observed" ? `measured, ${rate.samples} sample(s)` : "preset"})`
+      );
+
+      const root = resolveGitRoot(process.cwd()) ?? project?.repoPath;
+      if (!root) return;
+      const tasksPath = path.join(getWetDir(root), "tasks.json");
+      const backlog = loadBacklog(tasksPath);
+      console.log(`\n=== Backlog (${root}) ===`);
+      if (!backlog) {
+        console.log(`No backlog at ${tasksPath}. It is created by the first wave (or by 'wet audit' / 'wet run').`);
+        return;
+      }
+      const count = (status: string): number => backlog.tasks.filter((t) => t.status === status).length;
+      console.log(
+        `Tasks: ${backlog.tasks.length} total · ${count("completed")} completed · ${count("pending") + count("in_progress")} pending · ${count("failed")} failed · ${count("skipped")} skipped`
+      );
+      console.log(`Suggestions for your review: ${backlog.suggestions.length}`);
+      console.log(`Audit branch: ${backlog.audit_branch} · audit passes: ${backlog.audit_passes}`);
+      const report = Reporter.findLatestReport(getWetDir(root));
+      if (report) console.log(`Latest report: ${report}`);
     });
 
   // wet report
@@ -425,8 +521,8 @@ if (process.argv.length <= 2) {
     .command("report")
     .description("Generate and output final markdown report")
     .action(() => {
-      const config = loadConfig();
-      const wetDir = getWetDir(config.project.root);
+      const root = resolveGitRoot(process.cwd()) ?? process.cwd();
+      const wetDir = getWetDir(root);
       const tasksPath = path.join(wetDir, "tasks.json");
       const backlog = loadBacklog(tasksPath);
       if (!backlog) {
@@ -439,7 +535,8 @@ if (process.argv.length <= 2) {
           auditBranch: backlog.audit_branch,
           durationMs: 0,
           stopReason: "Manual report request",
-          backlog
+          backlog,
+          provider: loadGlobalConfig().provider
         },
         wetDir
       );
@@ -454,7 +551,8 @@ if (process.argv.length <= 2) {
     .command("cleanup")
     .description("Clean up orphan worktrees and temporary branches")
     .action(async () => {
-      const config = loadConfig();
+      const root = requireRepoRoot();
+      const config = loadConfig(root);
       const gitManager = new GitManager({
         repoRoot: config.project.root,
         baseBranch: config.project.base_branch,
@@ -466,5 +564,80 @@ if (process.argv.length <= 2) {
       console.log("✓ Successfully cleaned up worktrees and temporary branches.");
     });
 
-  program.parse(process.argv);
+  // wet doctor
+  program
+    .command("doctor")
+    .description("Check that everything wet needs is in place (provider CLI, quota probe, watcher, project)")
+    .action(async () => {
+      let failures = 0;
+      const ok = (msg: string) => console.log(`✓ ${msg}`);
+      const warn = (msg: string) => console.log(`! ${msg}`);
+      const fail = (msg: string) => {
+        failures++;
+        console.log(`✗ ${msg}`);
+      };
+
+      const major = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
+      if (major >= 20) ok(`Node.js ${process.versions.node}`);
+      else fail(`Node.js ${process.versions.node}: version 20 or newer is required`);
+
+      let globalConfig;
+      try {
+        globalConfig = loadGlobalConfig();
+        ok(`Configuration ${getGlobalConfigPath()} (provider: ${globalConfig.provider})`);
+      } catch (err: any) {
+        fail(err.message);
+        process.exit(1);
+      }
+
+      const adapter = getAdapter(globalConfig.provider, globalConfig);
+      const installed = await adapter.checkInstalled();
+      if (installed.available) ok(`Provider CLI '${globalConfig.provider}' found (${installed.version ?? "unknown version"})`);
+      else fail(`Provider CLI '${globalConfig.provider}' is not installed or not in PATH`);
+
+      if (installed.available) {
+        const usage = await adapter.probeUsage();
+        const assessment = assessSchedule({ globalConfig, machineState: loadMachineState(), usage });
+        if (usage.buckets.length > 0) {
+          ok(`Quota probe works (${formatTopologyLabel(assessment.topology.type)})`);
+          for (const b of usage.buckets) console.log(`    ${formatBucketLine(b)}`);
+        } else if (assessment.bucketsOrigin === "manual_schedule") {
+          warn(`The provider does not report its quota (${usage.note ?? "no data"}): using your confirmed reset schedule`);
+        } else {
+          fail(
+            `Quota cannot be read (${usage.note ?? "no data"}) and no reset schedule is confirmed: wet stays fail-closed. Confirm one in 'wet' → Settings.`
+          );
+        }
+        console.log(`    Plan: ${assessment.plan.action} — ${assessment.plan.summary}`);
+      }
+
+      const watcher = await getWatcherStatus();
+      if (watcher.active) ok(`Background watcher: ${watcher.details}`);
+      else warn("Background watcher is not installed: nothing runs by itself ('wet service install')");
+
+      const project = loadMachineState().activeProject;
+      if (!project) {
+        warn("No project is armed ('wet arm' inside a repository)");
+      } else if (!fs.existsSync(project.repoPath) || !resolveGitRoot(project.repoPath)) {
+        fail(`Armed project ${project.repoPath} is missing or not a Git repository`);
+      } else {
+        ok(`Armed project: ${project.repoName} — ${formatStatusLabel(project.status)}`);
+        try {
+          const gates = loadConfig(project.repoPath).quality_gates.commands;
+          if (gates.length > 0) ok(`Quality gates: ${gates.map((g) => g.cmd).join(" · ")}`);
+          else warn("No quality gate detected for the armed project: changes would not be verified automatically");
+        } catch (err: any) {
+          fail(err.message);
+        }
+        if (project.lastRunError) warn(`Last error: ${project.lastRunError}`);
+      }
+
+      console.log(failures === 0 ? "\nAll essential checks passed." : `\n${failures} problem(s) need attention.`);
+      if (failures > 0) process.exitCode = 1;
+    });
+
+  program.parseAsync(process.argv).catch((err) => {
+    console.error("Error:", err?.message || String(err));
+    process.exit(1);
+  });
 }
