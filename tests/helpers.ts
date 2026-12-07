@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execa } from "execa";
+import pty from "node-pty";
 import yaml from "yaml";
 import {
   GlobalConfigSchema,
@@ -387,7 +388,7 @@ export interface SystemTools {
  * Stand-ins for systemctl, loginctl and crontab, so that no test ever reads or changes the
  * services of the machine it runs on. `systemd: false` simulates a system without a user manager.
  */
-export function mockSystemTools(dir: string, options: { systemd?: boolean } = {}): SystemTools {
+export function mockSystemTools(dir: string, options: { systemd?: boolean; enableFails?: boolean; hideProviders?: boolean } = {}): SystemTools {
   const binDir = path.join(dir, "system-bin");
   fs.mkdirSync(binDir, { recursive: true });
   const log = path.join(binDir, "systemctl.log");
@@ -401,12 +402,18 @@ export function mockSystemTools(dir: string, options: { systemd?: boolean } = {}
       `echo "$*" >> "${log}"`,
       options.systemd === false ? 'if [[ "$*" == *show-environment* ]]; then exit 1; fi' : "",
       `if [[ "$*" == *is-active* ]]; then if [ -f "${timer}" ]; then echo active; exit 0; fi; echo inactive; exit 3; fi`,
-      `if [[ "$*" == *"enable --now"* ]]; then touch "${timer}"; fi`,
+      options.enableFails
+        ? 'if [[ "$*" == *"enable --now"* ]]; then echo "Failed to enable unit: Access denied" >&2; exit 1; fi'
+        : `if [[ "$*" == *"enable --now"* ]]; then touch "${timer}"; fi`,
       `if [[ "$*" == *"disable --now"* ]]; then rm -f "${timer}"; fi`,
       "exit 0"
     ].join("\n")
   );
   script("loginctl", 'echo "Linger=no"');
+  if (options.hideProviders) {
+    // The machine running the tests may have real agent CLIs installed: they must not be found
+    for (const name of ["claude", "codex", "agy", "gemini"]) script(name, "exit 127");
+  }
   script(
     "crontab",
     [`if [ "$1" = "-l" ]; then if [ -f "${cron}" ]; then cat "${cron}"; exit 0; fi; echo "no crontab for user" >&2; exit 1; fi`, `if [ "$1" = "-" ]; then cat > "${cron}"; exit 0; fi`, "exit 1"].join(
@@ -490,5 +497,98 @@ export async function waitFor<T>(check: () => T | null | undefined | false, what
     if (value) return value;
     if (Date.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The interactive menu, driven through a pseudo-terminal like a person at a keyboard
+// ---------------------------------------------------------------------------------------------
+
+export const KEY = { enter: "\r", down: "\x1b[B", up: "\x1b[A", ctrlC: "\x03" } as const;
+
+/**
+ * An entry point that looks like a built checkout (`<dir>/app/dist/cli.js`) and runs the sources.
+ * The background watcher can only be installed from a compiled command line; this lets the tests
+ * install it without depending on whether `pnpm run build` was run.
+ */
+export function builtCliEntry(dir: string): string {
+  const dist = path.join(dir, "app", "dist");
+  fs.mkdirSync(dist, { recursive: true });
+  const entry = path.join(dist, "cli.js");
+  fs.writeFileSync(entry, `import(${JSON.stringify(pathToFileURL(CLI_ENTRY).href)});\n`);
+  return entry;
+}
+
+export interface WetSession {
+  /** Everything that was shown, without control sequences and without repeated redraws */
+  screen: string;
+  exitCode: number | null;
+}
+
+/**
+ * Starts `wet` (no arguments: the interactive menu) in a pseudo-terminal and plays `steps`:
+ * each one waits for a text to appear and then types the keys.
+ */
+export async function driveWet(
+  options: WetRunOptions & { steps: Array<[waitFor: string, keys: string]>; entry?: string; args?: string[] }
+): Promise<WetSession> {
+  const child = pty.spawn(process.execPath, ["--import", TSX_LOADER, options.entry ?? CLI_ENTRY, ...(options.args ?? [])], {
+    cwd: options.cwd,
+    cols: 100,
+    rows: 50,
+    env: { ...wetEnvironment(options), TERM: "xterm-256color" }
+  });
+  let raw = "";
+  child.onData((data) => {
+    raw += data;
+  });
+  // A prompt redraws itself by moving the cursor and erasing: each redraw becomes a line of its
+  // own here, so text that replaced a spinner frame is not glued to it.
+  const plain = (): string =>
+    raw
+      .replace(/\x1b\[[0-9;?]*[ABCDEFGHJKST]/g, "\n")
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+      .replace(/\x1b[()][A-Z0-9]/g, "")
+      .replace(/\r/g, "\n");
+  const exited = new Promise<number>((resolve) => child.onExit(({ exitCode }) => resolve(exitCode)));
+  const screen = (): string => {
+    const lines: string[] = [];
+    for (const line of plain().split("\n").map((l) => l.trimEnd())) {
+      if (line.trim().length === 0 || /^[◒◐◓◑]/.test(line.trim())) continue;
+      if (lines[lines.length - 1] === line) continue;
+      lines.push(line);
+    }
+    return lines.join("\n");
+  };
+
+  const limit = options.timeoutMs ?? 60_000;
+  let cursor = 0;
+  try {
+    for (const [text, keys] of options.steps) {
+      const started = Date.now();
+      for (;;) {
+        const at = plain().indexOf(text, cursor);
+        if (at !== -1) {
+          cursor = at + text.length;
+          break;
+        }
+        if (Date.now() - started > limit) {
+          throw new Error(`The menu never showed "${text}". Screen so far:\n${screen()}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      // Give the prompt the time to start listening
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      child.write(keys);
+    }
+    const exitCode = await Promise.race([exited, new Promise<null>((resolve) => setTimeout(() => resolve(null), limit))]);
+    if (exitCode === null) throw new Error(`wet did not exit. Screen so far:\n${screen()}`);
+    return { screen: screen(), exitCode };
+  } finally {
+    try {
+      child.kill();
+    } catch {
+      // Already gone
+    }
   }
 }

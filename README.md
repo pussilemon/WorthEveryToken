@@ -72,18 +72,28 @@ npm link            # puts `wet` on your PATH
 ## Quick start
 
 ```bash
-wet                 # first run: choose the provider, install the background watcher
 cd /path/to/repo
-wet arm             # this is the repository to work on
-wet probe           # quota as the provider reports it, and the plan
-wet doctor          # checks that everything needed is in place
+wet
 ```
 
-That is all: the watcher does the rest. To try it without waiting for the schedule:
+The first time, `wet` asks three things: which subscription to use, whether to install the
+background watcher, and whether to work on this repository. Answer them (Enter accepts the
+suggestion each time) and you are done: it tells you when the first wave is planned and everything
+else happens by itself. A provider that does not report its quota adds one question: the day and
+time your subscription resets.
+
+On a machine that is already set up, `wet` opens a menu with the state of your quota. Enter arms the
+repository you are in; the same menu pauses, disarms, shows the plan and the report, and changes
+the settings.
+
+Everything is also available without the menu:
 
 ```bash
+wet arm             # work on the repository of the current directory
+wet probe           # quota as the provider reports it, and the plan
+wet doctor          # checks that everything needed is in place
 wet run --dry-run   # checks configuration, repository and quality gates; spends nothing
-wet run             # one session now: audit, fix, verify, commit
+wet run             # one session right now, without waiting for the schedule
 ```
 
 In the morning:
@@ -99,8 +109,8 @@ git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 
 | Command | What it does |
 | :--- | :--- |
-| `wet` | Interactive menu: setup, arm, run now, plan, report, settings |
-| `wet arm [--force]` | Make the current repository the one to work on (`--force` replaces another one) |
+| `wet` | First run: guided setup. Afterwards: a menu to arm, run now, see the plan and the report, pause, disarm, change settings |
+| `wet arm [--force]` | Make the current repository the one to work on. Arming it twice changes nothing; `--force` replaces another repository, or starts this one's cycle over |
 | `wet disarm` | Stop working on the armed repository (a running wave is stopped) |
 | `wet pause` / `wet resume` | Keep the repository armed but start no waves (a running wave ends after its current task) |
 | `wet probe [--json]` | Read the quota and show the plan |

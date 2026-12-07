@@ -201,6 +201,8 @@ export interface ArmProjectResult {
   conflict?: boolean;
   existingProject?: ActiveProject;
   activeProject?: ActiveProject;
+  /** The repository was armed already and has been left exactly as it was */
+  alreadyArmed?: boolean;
 }
 
 export function armProject(
@@ -220,6 +222,13 @@ export function armProject(
     }
 
     // Force replacement: terminate any active process running on the previous project
+    stopActiveRun(state.activeRunPid);
+  } else if (state.activeProject) {
+    // Arming twice is not a reset: the schedule, the audit branch of the cycle and a pause the
+    // user asked for all stay as they are. `forceReplace` starts the cycle over.
+    if (!options.forceReplace) {
+      return { success: true, activeProject: state.activeProject, alreadyArmed: true };
+    }
     stopActiveRun(state.activeRunPid);
   }
 

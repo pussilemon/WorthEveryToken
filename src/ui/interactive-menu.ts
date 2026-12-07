@@ -5,6 +5,7 @@ import path from "node:path";
 import { execa } from "execa";
 import {
   hasGlobalConfig,
+  getGlobalConfigPath,
   loadGlobalConfig,
   saveGlobalConfig,
   loadMachineState,
@@ -32,8 +33,10 @@ import {
   formatWaveTimelineTable,
   formatUsageReport,
   formatTopologyLabel,
+  formatStatusLabel,
   formatWhen
 } from "./formatters.js";
+import type { WavePlan } from "../scheduler/wave-planner.js";
 import { loadConfig, getWetDir } from "../config/loader.js";
 import { runManualSession } from "../core/manual-run.js";
 import { Reporter } from "../telemetry/reporter.js";
@@ -50,7 +53,84 @@ async function isCommandAvailable(cmd: string): Promise<boolean> {
   }
 }
 
-export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
+/** What will happen from here on without any further action: shown once a repository is armed. */
+export function describeNextSteps(params: {
+  plan: WavePlan;
+  watcherActive: boolean;
+  intervalMinutes: number;
+  branchPrefix?: string;
+}): string {
+  const { plan } = params;
+  const lines: string[] = [];
+  // Every line fits an 80-column terminal inside the note's frame
+  lines.push(
+    params.watcherActive
+      ? `• wet checks your quota every ${params.intervalMinutes} minutes (that costs no tokens).`
+      : pc.yellow("• The background watcher is NOT installed: nothing starts by itself.\n  Install it with 'wet service install'.")
+  );
+
+  const nextWave = plan.timeline[0];
+  const waves = `${plan.wavesNeeded} wave${plan.wavesNeeded === 1 ? "" : "s"}`;
+  switch (plan.action) {
+    case "FAIL_CLOSED_UNKNOWN_RESET":
+      lines.push(pc.yellow("• It does not know when your quota resets, so it will not start.\n  Confirm the reset day: wet → Settings."));
+      break;
+    case "WAIT_UNTIL_START":
+      lines.push(`• First wave: ${formatWhen(plan.plannedStartAt)} (${waves} planned before the reset).`);
+      break;
+    case "START_WAVE_NOW":
+      lines.push(
+        nextWave && !nextWave.due
+          ? `• There is quota to use: the first wave starts ${formatWhen(nextWave.plannedStartAt)}.`
+          : "• There is quota to use now: the first wave starts at the next check,\n  as soon as you are not working here."
+      );
+      break;
+    case "WAIT_WINDOW_UNLOCK":
+      lines.push(`• The rolling window is used up: work starts when it resets\n  (${formatWhen(plan.nextWakeAt)}).`);
+      break;
+    default:
+      lines.push("• Nothing is left to use in this quota cycle: work starts in the next one.");
+  }
+  if ((plan.expectedUnusedPct ?? 0) >= 1) {
+    lines.push(pc.yellow(`• Little time is left before the reset: about ${plan.expectedUnusedPct}% will expire this time.`));
+  }
+  lines.push(`• Changes go to the branch ${params.branchPrefix ?? "ai-weekend-audit"}-<date>.`);
+  lines.push("• Your checkout and your branches are never touched.");
+  lines.push("• 'wet status' shows what happened, 'wet report' the results.");
+  lines.push("• Run 'wet' again to pause, disarm or change settings.");
+  return lines.join("\n");
+}
+
+/** Title of the closing note: "automatic" is only promised when the watcher is really there. */
+function armedTitle(repoName: string, watcherActive: boolean): string {
+  return watcherActive ? `"${repoName}" is armed: the rest is automatic` : `"${repoName}" is armed, but nothing will start yet`;
+}
+
+/** Installs the background watcher and reports the outcome; a failure is explained, not thrown. */
+async function installWatcherWithFeedback(intervalMinutes: number): Promise<boolean> {
+  const s = p.spinner();
+  s.start("Installing background watcher...");
+  try {
+    const res = await installBackgroundWatcher(intervalMinutes);
+    s.stop(res.message);
+    if (res.lingerWarning) {
+      p.note(res.lingerWarning, "Notice for SSH Sessions");
+    }
+    return true;
+  } catch (err: any) {
+    s.stop("The background watcher could not be installed.");
+    // What the system said is more useful than the command that failed
+    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
+    const reason = stderr || err?.shortMessage || err?.message || String(err);
+    p.note(
+      `${reason}\n\nNothing will start by itself until the watcher is installed.\nFix the problem, then run: wet service install`,
+      "Watcher not installed"
+    );
+    return false;
+  }
+}
+
+export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConfig; armed: boolean }> {
   p.intro(pc.bold(pc.cyan(`Welcome to WorthEveryToken (wet) v${getVersion()} — Initial Setup`)));
 
   const s = p.spinner();
@@ -109,6 +189,12 @@ export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
 
   const globalConfig = loadGlobalConfig();
   globalConfig.provider = selectedProvider as ProviderId;
+  if (globalConfig.provider === "custom" && !globalConfig.custom_provider) {
+    p.note(
+      `A custom provider is described by hand: add a custom_provider section to\n${getGlobalConfigPath()}\n(binary, audit_args, exec_args, optionally usage_cmd; the README has an example).\nUntil then no session can run.`,
+      "Custom provider needs its commands"
+    );
+  }
 
   // Step 2: Auto-detect live quota and topology
   s.start(`Step 2/3 — Detecting quota, buckets, and topology for ${selectedProvider}...`);
@@ -184,9 +270,9 @@ export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
     }
   }
 
-  // Step 3: Background invisible mode
+  // Step 3: the background watcher is what makes everything else automatic
   const installWatcher = await p.confirm({
-    message: "Step 3/3 — Enable Invisible Background Mode (systemd/cron + Zero-Touch Git)?",
+    message: "Step 3/3 — Install the background watcher (it starts the work by itself)?",
     initialValue: true
   });
 
@@ -198,42 +284,47 @@ export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
   saveGlobalConfig(globalConfig);
 
   if (installWatcher) {
-    s.start("Installing background watcher...");
-    const res = await installBackgroundWatcher(globalConfig.schedule.watcher_interval_minutes);
-    s.stop(res.message);
-    if (res.lingerWarning) {
-      p.note(res.lingerWarning, "Notice for SSH Sessions");
-    }
+    await installWatcherWithFeedback(globalConfig.schedule.watcher_interval_minutes);
+  }
+  const watcherActive = (await getWatcherStatus()).active === true;
 
-    const repoRoot = resolveGitRoot(process.cwd());
-    const alreadyArmed = loadMachineState().activeProject;
-    if (repoRoot && (!alreadyArmed || alreadyArmed.repoPath === repoRoot)) {
-      const arm = await p.confirm({
-        message: `Arm this repository (${path.basename(repoRoot)}) so wet works on it before the next reset?`,
-        initialValue: true
-      });
-      if (arm === true) {
-        armProject(repoRoot, { forceReplace: false });
-        ensureWetIgnored(repoRoot);
-        p.note(`"${path.basename(repoRoot)}" is armed. Nothing in your working tree or current branch will be touched.`, "Project Armed");
-      }
+  let armed = false;
+  const repoRoot = resolveGitRoot(process.cwd());
+  const alreadyArmed = loadMachineState().activeProject;
+  if (repoRoot && (!alreadyArmed || alreadyArmed.repoPath === repoRoot)) {
+    const arm = await p.confirm({
+      message: `Work on this repository (${path.basename(repoRoot)}) before the next reset?`,
+      initialValue: true
+    });
+    if (arm === true) {
+      armProject(repoRoot, { forceReplace: false });
+      ensureWetIgnored(repoRoot);
+      armed = true;
+      const { plan } = assessSchedule({ globalConfig, machineState: loadMachineState(), usage });
+      p.note(
+        describeNextSteps({ plan, watcherActive, intervalMinutes: globalConfig.schedule.watcher_interval_minutes }),
+        armedTitle(path.basename(repoRoot), watcherActive)
+      );
     }
+  } else if (!repoRoot) {
+    p.note("To choose the repository to work on: cd into it and run 'wet' again.", "No repository here");
   }
 
   p.outro(pc.green(`WorthEveryToken v${getVersion()} configured successfully!`));
-  return globalConfig;
+  return { globalConfig, armed };
 }
 
 export async function runInteractiveMenu(): Promise<void> {
   if (!hasGlobalConfig()) {
-    await runFirstRunWizard();
+    const setup = await runFirstRunWizard();
+    // Set up and armed: there is nothing left to choose
+    if (setup.armed) return;
   }
 
   const globalConfig = loadGlobalConfig();
   const machineState = loadMachineState();
   const cwd = process.cwd();
   const repoRoot = resolveGitRoot(cwd);
-  const isGit = repoRoot !== null;
   const projectConfig = repoRoot && fs.existsSync(path.join(repoRoot, "wet.config.yaml")) ? loadConfig(repoRoot) : undefined;
   const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
   const topModel = adapter.getTopModelProfile(globalConfig);
@@ -292,49 +383,54 @@ export async function runInteractiveMenu(): Promise<void> {
 
   const armed = machineState.activeProject;
   const isPaused = armed?.status === "paused";
+  const armedHere = Boolean(armed && repoRoot && armed.repoPath === repoRoot);
 
   const action = await p.select({
     message: "What would you like to do?",
+    // Labels and hints are kept short enough for an 80-column terminal
     options: [
       {
         value: "arm",
-        label: "1. Arm / Schedule this repository for the next pre-reset cycle",
-        hint: isGit ? repoRoot : "Warning: current directory is not a Git repository"
+        label: armedHere ? "1. This repository is armed ✓ (show what happens next)" : "1. Arm this repository",
+        hint: armedHere
+          ? undefined
+          : repoRoot
+            ? path.basename(repoRoot)
+            : "not a Git repository: cd into one first"
       },
       {
         value: "run_now",
-        label: "2. Run an immediate session (Audit + Fix tasks on current project now)",
-        hint: "Executes pipeline immediately without waiting for reset"
+        label: "2. Run a session now (audit + fix)",
+        hint: "without waiting for the schedule"
       },
       {
         value: "view_plan",
-        label: "3. View Wave Plan & detailed status",
-        hint: "Quota buckets, wave timeline and measured burn rate"
+        label: "3. View the wave plan and the quota",
+        hint: "quota buckets, timeline, measured burn rate"
       },
       {
         value: "view_report",
-        label: "4. Open / Print latest generated Report",
+        label: "4. Show the latest report",
         hint: ".wet/REPORT-*.md"
       },
       {
         value: "pause_resume",
-        label: isPaused ? "5. Resume the paused project" : "5. Pause the armed project (keep it, but start no waves)",
-        hint: armed ? armed.repoName : "None armed"
+        label: isPaused ? "5. Resume the paused project" : "5. Pause the armed project",
+        hint: armed ? (isPaused ? armed.repoName : `${armed.repoName}: kept, but no wave starts`) : "none armed"
       },
       {
         value: "disarm",
-        label: "6. Disarm / Cancel current scheduled project on this machine",
-        hint: armed ? armed.repoName : "None armed"
+        label: "6. Disarm the armed project",
+        hint: armed ? armed.repoName : "none armed"
       },
       {
         value: "settings",
-        label: "7. Settings (provider, model, reset schedule, background watcher)",
-        hint: "Configure ~/.wet/config.yaml"
+        label: "7. Settings",
+        hint: "provider, model, reset schedule, background watcher"
       },
       {
         value: "exit",
-        label: "8. Exit",
-        hint: "Quit menu"
+        label: "8. Exit"
       }
     ]
   });
@@ -376,11 +472,31 @@ export async function runInteractiveMenu(): Promise<void> {
           : "No toolchain detected: changes will NOT be verified automatically.\nRun 'wet init' and add your checks under quality_gates.commands.",
         "Quality gates for this project"
       );
-      if (!watcherStatus.active) {
-        p.note("The background watcher is not installed, so nothing will start by itself.\nSettings → Reinstall background watcher.", "Heads-up");
+      // Without the watcher nothing would ever start: offer it right here
+      let watcherActive = watcherStatus.active === true;
+      if (!watcherActive) {
+        const install = await p.confirm({
+          message: "The background watcher is not installed: nothing would start by itself. Install it?",
+          initialValue: true
+        });
+        if (install === true) {
+          await installWatcherWithFeedback(globalConfig.schedule.watcher_interval_minutes);
+          watcherActive = (await getWatcherStatus()).active === true;
+        }
       }
 
-      p.outro(pc.green(`Project ${path.basename(repoRoot)} armed successfully! ${plan.summary}`));
+      p.note(
+        describeNextSteps({
+          plan,
+          watcherActive,
+          intervalMinutes: globalConfig.schedule.watcher_interval_minutes,
+          branchPrefix: projectConfig?.project.audit_branch_prefix
+        }),
+        armResult.alreadyArmed
+          ? `"${path.basename(repoRoot)}": ${formatStatusLabel(armResult.activeProject?.status ?? "armed")}`
+          : armedTitle(path.basename(repoRoot), watcherActive)
+      );
+      p.outro(pc.green(armResult.alreadyArmed ? "Nothing to do: wet is taking care of it." : `Project ${path.basename(repoRoot)} armed successfully!`));
       break;
     }
 
@@ -587,9 +703,8 @@ export async function runInteractiveMenu(): Promise<void> {
           `Fallback reset configured: ${globalConfig.schedule.fallback_weekly_reset_day.toUpperCase()} at ${globalConfig.schedule.fallback_weekly_reset_time}`
         );
       } else if (settingChoice === "watcher_install") {
-        const res = await installBackgroundWatcher(globalConfig.schedule.watcher_interval_minutes);
-        if (res.lingerWarning) p.note(res.lingerWarning, "Notice");
-        p.outro(res.message);
+        const installed = await installWatcherWithFeedback(globalConfig.schedule.watcher_interval_minutes);
+        p.outro(installed ? "Background watcher ready." : "Background watcher not installed.");
       } else if (settingChoice === "watcher_uninstall") {
         const res = await uninstallBackgroundWatcher();
         p.outro(res.message);

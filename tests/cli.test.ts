@@ -157,6 +157,18 @@ describe("wet command line", () => {
       expect(fs.readFileSync(path.join(repo, ".git", "info", "exclude"), "utf-8")).toMatch(/^\.wet\/$/m);
       expect(await git(repo, "status", "--porcelain")).toBe("");
 
+      // Arming it again changes nothing: a pause, for instance, is kept
+      await wet(["pause"]);
+      const armedAt = machineState().activeProject?.armedAt;
+      const again = await wet(["arm"]);
+      expect(again.exitCode).toBe(0);
+      expect(again.stdout).toContain(`✓ Already armed: ${path.basename(repo)} — paused (run 'wet resume' to continue)`);
+      expect(again.stdout).toContain("'wet arm --force' starts its cycle over");
+      expect(machineState().activeProject).toMatchObject({ status: "paused", armedAt });
+      const restarted = await wet(["arm", "--force"]);
+      expect(restarted.stdout).toContain(`✓ Successfully armed project: ${path.basename(repo)}`);
+      expect(machineState().activeProject?.status).toBe("armed");
+
       const conflict = await wet(["arm"], other);
       expect(conflict.exitCode).toBe(1);
       expect(conflict.stderr).toContain(`Conflict: Project "${path.basename(repo)}"`);

@@ -63,6 +63,22 @@ describe("GlobalStore Single Active Project Enforcement", () => {
     expect(state3.activeProject?.repoName).toBe("repo-b");
   });
 
+  it("leaves an armed repository alone when it is armed again, unless forced", () => {
+    armProject(repoADir);
+    updateActiveProject({ status: "paused", auditBranch: "ai-weekend-audit-20261207", auditPassCount: 2, breakerTrips: 1 });
+    const before = loadMachineState().activeProject;
+
+    const again = armProject(repoADir);
+    expect(again).toMatchObject({ success: true, alreadyArmed: true });
+    expect(again.activeProject).toEqual(before);
+    // The pause the user asked for, the audit branch of the cycle and the counters are all kept
+    expect(loadMachineState().activeProject).toEqual(before);
+
+    const forced = armProject(repoADir, { forceReplace: true });
+    expect(forced.alreadyArmed).toBeUndefined();
+    expect(loadMachineState().activeProject).toMatchObject({ status: "armed", auditBranch: null, auditPassCount: 0, breakerTrips: 0 });
+  });
+
   it("disarms active project and clears state", () => {
     armProject(repoADir);
     const disarmed = disarmProject();

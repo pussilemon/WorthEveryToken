@@ -149,7 +149,7 @@ if (process.argv.length <= 2) {
   program
     .command("arm")
     .description("Schedule the current repository for autonomous pre-reset wave execution")
-    .option("-f, --force", "Force replace existing active project if another repository is armed")
+    .option("-f, --force", "Replace another armed repository, or start this one's cycle over")
     .action((opts) => {
       const root = requireRepoRoot();
       const res = armProject(root, { forceReplace: Boolean(opts.force) });
@@ -161,7 +161,12 @@ if (process.argv.length <= 2) {
       }
       ensureWetIgnored(root);
 
-      console.log(`✓ Successfully armed project: ${res.activeProject?.repoName ?? path.basename(root)}`);
+      if (res.alreadyArmed && res.activeProject) {
+        console.log(`✓ Already armed: ${res.activeProject.repoName} — ${formatStatusLabel(res.activeProject.status)}`);
+        console.log("  Nothing was changed ('wet arm --force' starts its cycle over).");
+      } else {
+        console.log(`✓ Successfully armed project: ${res.activeProject?.repoName ?? path.basename(root)}`);
+      }
       console.log(`  Path: ${res.activeProject?.repoPath ?? root}`);
       const gates = loadConfig(root).quality_gates.commands;
       if (gates.length > 0) {
