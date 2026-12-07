@@ -264,10 +264,6 @@ The tests never call a real provider and never touch `~/.wet` or the machine's s
 test file gets a throwaway home, and the end-to-end tests drive the real command line against a
 scripted provider (`tests/fixtures/fake-provider.mjs`) with a quota that runs out.
 
-`vendor/` holds Git submodules kept for reference; nothing in `src/` imports them and they are not
-needed to build or run. `docker/Dockerfile.sandbox` is a starting point for running `wet` inside a
-container and is not used by `wet` itself.
-
 ## License
 
 MIT
