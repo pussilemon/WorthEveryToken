@@ -192,4 +192,71 @@ describe("GitManager Integration", () => {
 
     await gitManager.removeWorktree(task.id);
   });
+
+  it("should handle cherry-pick conflict gracefully via rebase abort without corrupting audit-head", async () => {
+    fs.writeFileSync(path.join(tmpDir, "shared.txt"), "line1\noriginal\n", "utf-8");
+    await execa("git", ["add", "shared.txt"], { cwd: tmpDir });
+    await execa("git", ["commit", "-m", "add shared.txt"], { cwd: tmpDir });
+
+    const gitManager = new GitManager({ repoRoot: tmpDir, baseBranch: "main" });
+    await gitManager.initAuditBranch();
+
+    const makeTaskObj = (id: string): Task => ({
+      id,
+      title: `Task ${id}`,
+      category: "bug",
+      severity: "high",
+      assigned_agent: "claude",
+      target_files: ["shared.txt"],
+      depends_on: [],
+      description: "Conflicting task edit description here",
+      acceptance_criteria: ["Done"],
+      estimated_complexity: "small",
+      status: "pending",
+      retries: 0,
+      commit_sha: null,
+      failure_reason: null,
+      digest: null
+    });
+
+    const wtA = await gitManager.createWorktree("T-010");
+    const wtB = await gitManager.createWorktree("T-011");
+
+    // Both tasks modify the exact same line differently
+    fs.writeFileSync(path.join(wtA, "shared.txt"), "line1\nchange_from_A\n", "utf-8");
+    const shaA = await gitManager.commitTaskInWorktree("T-010", makeTaskObj("T-010"), wtA);
+
+    fs.writeFileSync(path.join(wtB, "shared.txt"), "line1\nchange_from_B\n", "utf-8");
+    const shaB = await gitManager.commitTaskInWorktree("T-011", makeTaskObj("T-011"), wtB);
+
+    expect(await gitManager.integrateTask("T-010", shaA, wtA)).toBe(true);
+    // Conflicting B must return false and abort cleanly (no stuck rebase/cherry-pick)
+    expect(await gitManager.integrateTask("T-011", shaB, wtB)).toBe(false);
+
+    const { stdout: auditStatus } = await execa("git", ["status", "--porcelain"], {
+      cwd: gitManager.auditHeadDir
+    });
+    expect(auditStatus.trim()).toBe("");
+    const realHeadSha = await gitManager.getAuditHeadSha();
+    expect(realHeadSha).toMatch(/^[a-f0-9]{40}$/);
+
+    await gitManager.cleanupAll();
+  });
+
+  it("should switch .wet/audit-head to new auditBranch when initialized for a new branch name", async () => {
+    const gmDay1 = new GitManager({ repoRoot: tmpDir, baseBranch: "main", auditBranchPrefix: "audit-day1" });
+    await gmDay1.initAuditBranch();
+
+    const gmDay2 = new GitManager({ repoRoot: tmpDir, baseBranch: "main", auditBranchPrefix: "audit-day2" });
+    await gmDay2.initAuditBranch();
+
+    const { stdout: activeBranchInHead } = await execa(
+      "git",
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      { cwd: gmDay2.auditHeadDir }
+    );
+    expect(activeBranchInHead.trim()).toBe(gmDay2.auditBranch);
+
+    await gmDay2.cleanupAll();
+  });
 });

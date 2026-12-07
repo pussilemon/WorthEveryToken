@@ -180,4 +180,41 @@ describe("DagScheduler", () => {
     expect(tasks[0]?.status).toBe("completed");
     expect(tasks[1]?.status).toBe("completed");
   });
+
+  it("should skip tasks whose depends_on references a missing task ID and cascade to children", async () => {
+    const scheduler = new DagScheduler({ maxParallelWorkers: 2 });
+    const tasks: Task[] = [
+      createMockTask({ id: "T-001", depends_on: ["T-999"], target_files: ["src/a.ts"] }),
+      createMockTask({ id: "T-002", depends_on: ["T-001"], target_files: ["src/b.ts"] }),
+      createMockTask({ id: "T-003", target_files: ["src/c.ts"] })
+    ];
+
+    const ran: string[] = [];
+    await scheduler.runScheduler(tasks, async (t) => {
+      ran.push(t.id);
+      return "completed";
+    });
+
+    expect(ran).toEqual(["T-003"]);
+    expect(tasks[0]?.status).toBe("skipped");
+    expect(tasks[0]?.failure_reason).toContain("Missing dependency T-999");
+    expect(tasks[1]?.status).toBe("skipped");
+    expect(tasks[2]?.status).toBe("completed");
+  });
+
+  it("should catch exceptions inside executeTask and mark task failed while cascading", async () => {
+    const scheduler = new DagScheduler({ maxParallelWorkers: 2 });
+    const tasks: Task[] = [
+      createMockTask({ id: "T-001", target_files: ["src/a.ts"] }),
+      createMockTask({ id: "T-002", depends_on: ["T-001"], target_files: ["src/b.ts"] })
+    ];
+
+    await scheduler.runScheduler(tasks, async () => {
+      throw new Error("Unexpected boom");
+    });
+
+    expect(tasks[0]?.status).toBe("failed");
+    expect(tasks[0]?.failure_reason).toBe("Unexpected boom");
+    expect(tasks[1]?.status).toBe("skipped");
+  });
 });

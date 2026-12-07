@@ -99,8 +99,15 @@ export class Orchestrator {
     this.burnProfiler = new BurnProfiler();
   }
 
-  public async runAudit(maxTasks?: number): Promise<Backlog> {
-    const max = maxTasks ?? this.config.limits.max_total_tasks;
+  private requestStop(reason: string): void {
+    if (!this.stopRequested) {
+      this.stopRequested = true;
+      this.stopReason = reason;
+    }
+  }
+
+  public async runAudit(maxTasks?: number, selectedModel?: string | null): Promise<Backlog> {
+    const max = maxTasks ?? this.globalConfig.execution.max_tasks_per_audit ?? this.config.limits.max_total_tasks;
     logger.info({ maxTasks: max, provider: this.adapter.provider }, "Starting Phase 1 Read-Only Codebase Audit");
 
     const wetDir = getWetDir(this.config.project.root);
@@ -116,8 +123,9 @@ export class Orchestrator {
       });
 
       const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
+      const effectiveAuditModel = selectedModel ?? modelProfile.model;
       result = await this.adapter.runAudit(auditPrompt, auditWorktreePath, {
-        model: modelProfile.model,
+        model: effectiveAuditModel,
         extraFlags: modelProfile.extraFlags,
         allowedTools: "Read,Glob,Grep",
         phase: "audit"
@@ -157,35 +165,25 @@ export class Orchestrator {
 
   public async runWave(options: OrchestratorRunOptions = {}): Promise<WaveRunResult> {
     const startTime = Date.now();
+    this.stopRequested = false;
+    this.stopReason = "Backlog completed";
+    this.rateLimitType = undefined;
+
     await this.gitManager.checkPreflight();
 
-    const auditBranch = await this.gitManager.initAuditBranch(options.resume);
     const wetDir = getWetDir(this.config.project.root);
     const tasksPath = path.join(wetDir, "tasks.json");
-
-    let backlog: Backlog | null = null;
-    if (fs.existsSync(tasksPath)) {
-      backlog = loadBacklog(tasksPath);
-      logger.info("Loaded existing backlog from tasks.json");
-    }
-
-    if (!backlog) {
-      backlog = await this.runAudit();
-    }
-
-    // When resuming, reset any tasks left 'in_progress' from a previous crash/kill back to 'pending'
-    if (options.resume) {
-      for (const t of backlog.tasks) {
-        if (t.status === "in_progress") {
-          t.status = "pending";
-          logger.info({ taskId: t.id }, "Reset interrupted task from in_progress to pending");
-        }
-      }
-      saveBacklog(tasksPath, backlog);
-    }
+    let backlog: Backlog | null = fs.existsSync(tasksPath) ? loadBacklog(tasksPath) : null;
 
     if (options.dryRun) {
-      logger.info({ tasks: backlog.tasks.length, auditBranch }, "Dry-run mode: plan verified without executing tasks");
+      logger.info(
+        {
+          existingTasks: backlog?.tasks.length ?? 0,
+          auditBranch: this.gitManager.auditBranch,
+          qualityGates: this.config.quality_gates.commands.map((g) => g.cmd)
+        },
+        "Dry-run mode: verified configuration, git preflight, and quality gates without creating branches or burning tokens"
+      );
       return {
         outcome: "COMPLETED",
         stopReason: "Dry-run verified",
@@ -194,14 +192,38 @@ export class Orchestrator {
       };
     }
 
-    const workers = options.workers ?? this.config.project.max_parallel_workers;
+    const auditBranch = await this.gitManager.initAuditBranch(options.resume);
+
+    if (!backlog) {
+      backlog = await this.runAudit(undefined, options.selectedModel);
+    } else {
+      logger.info("Loaded existing backlog from tasks.json");
+    }
+
+    // When resuming, reset any tasks left 'in_progress' from a previous crash/kill back to 'pending'
+    if (options.resume) {
+      let modified = false;
+      for (const t of backlog.tasks) {
+        if (t.status === "in_progress") {
+          t.status = "pending";
+          modified = true;
+          logger.info({ taskId: t.id }, "Reset interrupted task from in_progress to pending");
+        }
+      }
+      if (modified) {
+        saveBacklog(tasksPath, backlog);
+      }
+    }
+
+    const workers = options.workers ?? this.globalConfig.execution.max_parallel_workers ?? this.config.project.max_parallel_workers;
     const scheduler = new DagScheduler({ maxParallelWorkers: workers });
 
-    // Handle process interruption gracefully
+    let handlingSignal = false;
     const handleSignal = async (sig: string) => {
+      if (handlingSignal) return;
+      handlingSignal = true;
       logger.warn({ signal: sig }, "Received shutdown signal. Gracefully stopping orchestrator...");
-      this.stopRequested = true;
-      this.stopReason = `Interrupted by ${sig}`;
+      this.requestStop(`Interrupted by ${sig}`);
       if (backlog) {
         for (const t of backlog.tasks) {
           if (t.status === "in_progress") {
@@ -223,194 +245,226 @@ export class Orchestrator {
       process.exit(0);
     };
 
-    process.on("SIGINT", () => handleSignal("SIGINT"));
-    process.on("SIGTERM", () => handleSignal("SIGTERM"));
+    const sigintHandler = () => {
+      void handleSignal("SIGINT");
+    };
+    const sigtermHandler = () => {
+      void handleSignal("SIGTERM");
+    };
+    process.on("SIGINT", sigintHandler);
+    process.on("SIGTERM", sigtermHandler);
 
-    await scheduler.runScheduler(backlog.tasks, async (task: Task): Promise<TaskExecutionOutcome> => {
-      if (this.stopRequested) {
-        task.status = "pending";
-        return "aborted";
-      }
+    const recordFailureWithAnomaly = async (task: Task, reason: string): Promise<void> => {
+      task.status = "failed";
+      task.failure_reason = reason;
+      const anomaly = await this.burnProfiler.profileTask(task, backlog!.tasks);
+      this.circuitBreaker.recordFailure(task.id, reason, anomaly);
+    };
 
-      // Check external safety callback (CycleGuard Level 1 & 3, UserActivityGuard)
-      if (options.onBeforeTaskCheck) {
-        const check = await options.onBeforeTaskCheck();
-        if (!check.allowed) {
-          this.stopRequested = true;
-          this.stopReason = check.reason ?? "Safety check halted execution";
-          logger.warn({ reason: this.stopReason }, "Halting wave before task start");
+    const computeAvgDurationMs = (): number | undefined => {
+      const durations = backlog!.tasks
+        .filter((t) => t.status === "completed" && typeof t.metrics?.duration_ms === "number" && t.metrics.duration_ms > 0)
+        .map((t) => t.metrics!.duration_ms!);
+      if (durations.length === 0) return undefined;
+      return Math.round(durations.reduce((sum, d) => sum + d, 0) / durations.length);
+    };
+
+    try {
+      await scheduler.runScheduler(backlog.tasks, async (task: Task): Promise<TaskExecutionOutcome> => {
+        if (this.stopRequested) {
           task.status = "pending";
           return "aborted";
         }
-      }
 
-      // Check hardStopAt and CycleGuard fit check before starting a new task
-      if (options.hardStopAt) {
-        const fitCheck = CycleGuard.canStartNextTask({
-          now: new Date(),
-          hardStopAt: options.hardStopAt,
-          minTaskReserveMinutes: 6
-        });
-        if (!fitCheck.allowed) {
-          this.stopRequested = true;
-          this.stopReason = fitCheck.reason ?? "HARD_STOP_PRE_RESET";
-          logger.warn({ reason: this.stopReason }, "Halting wave before task start");
-          task.status = "pending";
-          return "aborted";
-        }
-      }
-
-      // Check Quota Guard limits (ONLY for Claude provider)
-      if (this.adapter.provider === "claude") {
-        const quotaCheck = this.quotaGuard.shouldStop();
-        if (quotaCheck.stop) {
-          this.stopRequested = true;
-          this.stopReason = quotaCheck.reason ?? "Quota limit reached";
-          logger.warn({ reason: this.stopReason }, "QuotaGuard safety threshold reached, halting execution");
-          task.status = "pending";
-          return "aborted";
-        }
-      }
-
-      // Check Circuit Breaker
-      if (this.circuitBreaker.isOpen()) {
-        this.stopRequested = true;
-        this.stopReason = `Circuit Breaker OPEN: ${this.circuitBreaker.getTripReason()}`;
-        task.status = "pending";
-        return "aborted";
-      }
-
-      const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
-      const effectiveModel = options.selectedModel ?? modelProfile.model;
-
-      logger.info({ taskId: task.id, provider: this.adapter.provider, model: effectiveModel }, "Executing task in isolated worktree");
-      const worktreePath = await this.gitManager.createWorktree(task.id);
-
-      try {
-        let taskPassed = false;
-
-        const promptPath = fs.existsSync("prompts/phase2-execute.md")
-          ? "prompts/phase2-execute.md"
-          : "prompts/phase2-claude-fix.md";
-
-        const prompt = compilePrompt(promptPath, {
-          TASK_ID: task.id,
-          TASK_TITLE: task.title,
-          TASK_CATEGORY: task.category,
-          TASK_SEVERITY: task.severity,
-          TARGET_FILES: task.target_files.join(", "),
-          TASK_DESCRIPTION: task.description,
-          ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n")
-        });
-
-        const result = await this.adapter.runTask(prompt, worktreePath, {
-          maxTurns: this.config.limits.claude_max_turns_per_task,
-          maxBudgetUsd: this.config.limits.claude_max_budget_usd_per_task,
-          deadlineAt: options.hardStopAt,
-          model: effectiveModel,
-          extraFlags: modelProfile.extraFlags,
-          taskId: task.id,
-          phase: "execute"
-        });
-
-        if (result.status === "RATE_LIMITED") {
-          this.stopRequested = true;
-          this.rateLimitType = result.rateLimitType ?? "5h";
-          this.stopReason = `Rate limit encountered (${this.rateLimitType}): ${result.rateLimitReset ?? "wait for reset"}`;
-          task.status = "pending";
-          task.failure_reason = null;
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog);
-          return "aborted";
-        }
-
-        if (result.status === "BLOCKED") {
-          task.status = "skipped";
-          task.failure_reason = result.blockedReason ?? "Marked BLOCKED by agent";
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog);
-          return "skipped";
-        }
-
-        if (result.status === "DONE") {
-          task.digest = result.digest;
-          taskPassed = true;
-        } else {
-          task.failure_reason = result.error ?? "Execution failed";
-        }
-
-        task.metrics = {
-          provider: this.adapter.provider,
-          agent_used: this.adapter.provider,
-          fallback_triggered: false
-        };
-
-        if (!taskPassed) {
-          this.circuitBreaker.recordFailure(task.id, task.failure_reason ?? undefined);
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog);
-          return "failed";
-        }
-
-        // Run Quality Gates & Auto-Repair loop
-        const gatesPassed = await this.qualityGatesRunner.runAutoRepairLoop(
-          task,
-          worktreePath,
-          this.adapter,
-          this.gitManager,
-          this.config.limits.max_retries_per_task,
-          "prompts/phase3-repair.md",
-          options.hardStopAt,
-          effectiveModel,
-          modelProfile.extraFlags
-        );
-
-        if (!gatesPassed) {
-          this.circuitBreaker.recordFailure(task.id, task.failure_reason ?? undefined);
-          await this.gitManager.removeWorktree(task.id);
-          saveBacklog(tasksPath, backlog);
-          return "failed";
-        }
-
-        // Commit and integrate
-        const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);
-        task.commit_sha = sha;
-
-        const integrated = await this.gitManager.integrateTask(task.id, sha, worktreePath, async () => {
-          const res = await this.qualityGatesRunner.runAllGates(worktreePath);
-          return res.passed;
-        });
-
-        if (integrated) {
-          this.circuitBreaker.recordSuccess();
-          const anomaly = await this.burnProfiler.profileTask(task, backlog.tasks);
-          if (anomaly.hasAnomaly) {
-            logger.warn({ taskId: task.id, anomaly }, "Burn profiler detected anomaly");
+        // Check external safety callback (CycleGuard Level 1 & 3, UserActivityGuard)
+        if (options.onBeforeTaskCheck) {
+          const check = await options.onBeforeTaskCheck();
+          if (!check.allowed) {
+            this.requestStop(check.reason ?? "Safety check halted execution");
+            logger.warn({ reason: this.stopReason }, "Halting wave before task start");
+            task.status = "pending";
+            return "aborted";
           }
-        } else {
-          task.failure_reason = "Failed integration merge/cherry-pick onto audit branch";
-          this.circuitBreaker.recordFailure(task.id, task.failure_reason);
         }
 
-        await this.gitManager.removeWorktree(task.id);
-        saveBacklog(tasksPath, backlog);
-        return integrated ? "completed" : "failed";
-      } catch (err: any) {
-        logger.error({ taskId: task.id, err }, "Unexpected error in task execution");
-        task.failure_reason = err?.message || String(err);
-        this.circuitBreaker.recordFailure(task.id, task.failure_reason ?? undefined);
-        await this.gitManager.removeWorktree(task.id);
-        saveBacklog(tasksPath, backlog);
-        return "failed";
-      }
-    });
+        // Check hardStopAt and CycleGuard fit check before starting a new task
+        if (options.hardStopAt) {
+          const fitCheck = CycleGuard.canStartNextTask({
+            now: new Date(),
+            hardStopAt: options.hardStopAt,
+            avgTaskDurationMs: computeAvgDurationMs(),
+            minTaskReserveMinutes: this.globalConfig.schedule.min_task_reserve_minutes ?? 6
+          });
+          if (!fitCheck.allowed) {
+            this.requestStop(fitCheck.reason ?? "HARD_STOP_PRE_RESET");
+            logger.warn({ reason: this.stopReason }, "Halting wave before task start");
+            task.status = "pending";
+            return "aborted";
+          }
+        }
 
+        // Check Quota Guard limits (for Claude provider)
+        if (this.adapter.provider === "claude") {
+          const quotaCheck = this.quotaGuard.shouldStop();
+          if (quotaCheck.stop) {
+            this.requestStop(quotaCheck.reason ?? "Quota limit reached");
+            logger.warn({ reason: this.stopReason }, "QuotaGuard safety threshold reached, halting execution");
+            task.status = "pending";
+            return "aborted";
+          }
+        }
+
+        // Check Circuit Breaker
+        if (this.circuitBreaker.isOpen()) {
+          this.requestStop(`Circuit Breaker OPEN: ${this.circuitBreaker.getTripReason()}`);
+          task.status = "pending";
+          return "aborted";
+        }
+
+        const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
+        const effectiveModel = options.selectedModel ?? modelProfile.model;
+
+        logger.info({ taskId: task.id, provider: this.adapter.provider, model: effectiveModel }, "Executing task in isolated worktree");
+        const taskStartMs = Date.now();
+        const worktreePath = await this.gitManager.createWorktree(task.id);
+
+        try {
+          const prompt = compilePrompt("prompts/phase2-execute.md", {
+            TASK_ID: task.id,
+            TASK_TITLE: task.title,
+            TASK_CATEGORY: task.category,
+            TASK_SEVERITY: task.severity,
+            TARGET_FILES: task.target_files.join(", "),
+            TASK_DESCRIPTION: task.description,
+            ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n")
+          });
+
+          const result = await this.adapter.runTask(prompt, worktreePath, {
+            maxTurns: this.config.limits.claude_max_turns_per_task,
+            maxBudgetUsd: this.config.limits.claude_max_budget_usd_per_task,
+            timeoutSec: this.config.limits.agy_wall_clock_timeout_sec ?? this.globalConfig.execution.task_timeout_sec,
+            deadlineAt: options.hardStopAt,
+            model: effectiveModel,
+            extraFlags: modelProfile.extraFlags,
+            taskId: task.id,
+            phase: "execute"
+          });
+
+          const taskDurationMs = result.metrics?.durationMs ?? (Date.now() - taskStartMs);
+
+          task.metrics = {
+            provider: this.adapter.provider,
+            agent_used: this.adapter.provider,
+            fallback_triggered: false,
+            duration_ms: taskDurationMs,
+            ...(result.metrics?.estimatedCostUsd !== undefined
+              ? { estimated_cost_usd: result.metrics.estimatedCostUsd }
+              : {})
+          };
+
+          if (result.status === "RATE_LIMITED") {
+            this.rateLimitType = result.rateLimitType ?? "5h";
+            this.requestStop(`Rate limit encountered (${this.rateLimitType}): ${result.rateLimitReset ?? "wait for reset"}`);
+            task.status = "pending";
+            task.failure_reason = null;
+            await this.gitManager.removeWorktree(task.id);
+            saveBacklog(tasksPath, backlog!);
+            return "aborted";
+          }
+
+          if (result.status === "BLOCKED") {
+            task.status = "skipped";
+            task.failure_reason = result.blockedReason ?? "Marked BLOCKED by agent";
+            await this.gitManager.removeWorktree(task.id);
+            saveBacklog(tasksPath, backlog!);
+            return "skipped";
+          }
+
+          if (result.status !== "DONE") {
+            const failReason = result.error ?? "Execution failed";
+            await recordFailureWithAnomaly(task, failReason);
+            await this.gitManager.removeWorktree(task.id);
+            saveBacklog(tasksPath, backlog!);
+            return "failed";
+          }
+
+          task.digest = result.digest;
+
+          // Run Quality Gates & Auto-Repair loop
+          const maxRetries = this.config.limits.max_retries_per_task ?? this.globalConfig.execution.max_retries_per_task;
+          const repairOutcome = await this.qualityGatesRunner.runAutoRepairLoopWithOutcome(
+            task,
+            worktreePath,
+            this.adapter,
+            this.gitManager,
+            maxRetries,
+            "prompts/phase3-repair.md",
+            options.hardStopAt,
+            effectiveModel,
+            modelProfile.extraFlags
+          );
+
+          if (repairOutcome.rateLimited) {
+            this.rateLimitType = repairOutcome.rateLimitType ?? "5h";
+            this.requestStop(
+              `Rate limit encountered (${this.rateLimitType}): ${repairOutcome.rateLimitReset ?? "wait for reset"}`
+            );
+            task.status = "pending";
+            task.failure_reason = null;
+            await this.gitManager.removeWorktree(task.id);
+            saveBacklog(tasksPath, backlog!);
+            return "aborted";
+          }
+
+          if (!repairOutcome.passed) {
+            await recordFailureWithAnomaly(task, task.failure_reason ?? "Quality gates failed");
+            await this.gitManager.removeWorktree(task.id);
+            saveBacklog(tasksPath, backlog!);
+            return "failed";
+          }
+
+          // Commit and integrate onto audit branch
+          const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);
+
+          const integrated = await this.gitManager.integrateTask(task.id, sha, worktreePath, async () => {
+            const res = await this.qualityGatesRunner.runAllGates(worktreePath);
+            return res.passed;
+          });
+
+          if (integrated) {
+            const integratedSha = await this.gitManager.getAuditHeadSha();
+            task.commit_sha = integratedSha ?? sha;
+            task.metrics.duration_ms = Date.now() - taskStartMs;
+            this.circuitBreaker.recordSuccess();
+          } else {
+            await recordFailureWithAnomaly(task, "Failed integration merge/cherry-pick onto audit branch");
+          }
+
+          await this.gitManager.removeWorktree(task.id);
+          saveBacklog(tasksPath, backlog!);
+          return integrated ? "completed" : "failed";
+        } catch (err: any) {
+          logger.error({ taskId: task.id, err }, "Unexpected error in task execution");
+          await recordFailureWithAnomaly(task, err?.message || String(err));
+          await this.gitManager.removeWorktree(task.id);
+          saveBacklog(tasksPath, backlog!);
+          return "failed";
+        }
+      });
+    } finally {
+      process.off("SIGINT", sigintHandler);
+      process.off("SIGTERM", sigtermHandler);
+      saveBacklog(tasksPath, backlog);
+    }
+
+    const totalCostUsd = backlog.tasks.reduce((sum, t) => sum + (t.metrics?.estimated_cost_usd ?? 0), 0);
     const reportPath = Reporter.saveReport(
       {
         auditBranch,
         durationMs: Date.now() - startTime,
         stopReason: this.stopReason,
-        backlog
+        backlog,
+        ...(totalCostUsd > 0 ? { totalCostUsd } : {})
       },
       wetDir
     );

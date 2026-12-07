@@ -116,4 +116,59 @@ describe("QuotaGuard", () => {
     expect(check.stop).toBe(true);
     expect(check.reason).toContain("reached max budget");
   });
+
+  it("buffers partial lines across incremental log writes and recovers cleanly from file truncation", () => {
+    const logFile = path.join(claudeDir, "stream.jsonl");
+    const fullLine = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      usage: { input_tokens: 10000, output_tokens: 2000 }
+    }) + "\n";
+
+    // Write half line without trailing newline
+    const splitIdx = Math.floor(fullLine.length / 2);
+    fs.writeFileSync(logFile, fullLine.slice(0, splitIdx), "utf-8");
+
+    const quotaGuard = new QuotaGuard(
+      { claudeMaxSessionBudgetUsd: 50, stopAtFiveHourQuotaPct: 90, stopAtWeeklyQuotaPct: 95 },
+      stateFile,
+      tmpDir
+    );
+
+    const scan1 = quotaGuard.scanLogs();
+    expect(scan1.tokens5h).toBe(0); // Incomplete line not dropped and not counted yet
+
+    // Complete the line with newline
+    fs.appendFileSync(logFile, fullLine.slice(splitIdx), "utf-8");
+    const scan2 = quotaGuard.scanLogs();
+    expect(scan2.tokens5h).toBe(12000);
+
+    // Truncate / rotate file with smaller payload
+    const rotatedLine = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      usage: { input_tokens: 1000, output_tokens: 0 }
+    }) + "\n";
+    fs.writeFileSync(logFile, rotatedLine, "utf-8");
+    const scan3 = quotaGuard.scanLogs();
+    expect(scan3.tokens5h).toBe(13000);
+  });
+
+  it("triggers shouldStop when 5h percentage threshold is reached", () => {
+    const logFile = path.join(claudeDir, "heavy.jsonl");
+    // ~1.5M output tokens -> $22.50 > 90% of $20 5h cap
+    const heavyLine = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      usage: { input_tokens: 0, output_tokens: 1_500_000 }
+    }) + "\n";
+    fs.writeFileSync(logFile, heavyLine, "utf-8");
+
+    const quotaGuard = new QuotaGuard(
+      { claudeMaxSessionBudgetUsd: 200, stopAtFiveHourQuotaPct: 90, stopAtWeeklyQuotaPct: 95 },
+      stateFile,
+      tmpDir
+    );
+
+    const check = quotaGuard.shouldStop();
+    expect(check.stop).toBe(true);
+    expect(check.reason).toContain("5-hour window usage");
+  });
 });

@@ -1,6 +1,10 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
 import { describe, it, expect } from "vitest";
 import { CodexAdapter, extractTextFromCodexStream } from "../src/adapters/codex-adapter.js";
 import { parseExitSignal, parseDigest } from "../src/adapters/agent-adapter.js";
+import { GlobalConfigSchema } from "../src/config/schema.js";
 
 describe("CodexAdapter (Flags, Sandboxing & Rate Limit Classification)", () => {
   it("should configure proper flags for audit (--sandbox read-only, no -p flag for prompt)", async () => {
@@ -97,5 +101,42 @@ describe("CodexAdapter (Flags, Sandboxing & Rate Limit Classification)", () => {
     expect(digest?.files_changed).toEqual(["src/auth.ts"]);
     expect(digest?.summary).toBe("Patched timing attack in token check");
     expect(digest?.tests_added).toBe(2);
+  });
+
+  it("should pass oversized (>32KB) prompts via stdin and forward extraFlags on runRepair without false 429", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wet-codex-stdin-"));
+    const stdinDump = path.join(tmpDir, "stdin.txt");
+    const argsDump = path.join(tmpDir, "args.txt");
+    const mockBin = path.join(tmpDir, "mock-codex.sh");
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/bin/bash
+echo "$@" > "${argsDump}"
+cat - > "${stdinDump}"
+echo '{"item":{"content":[{"type":"text","text":"Handled HTTP 429 quota edge case.\\n<WET_EXIT_SIGNAL status=\\"DONE\\"/>"}]}}'
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    try {
+      const adapter = new CodexAdapter({ binary: mockBin });
+      const profile = adapter.getTopModelProfile(GlobalConfigSchema.parse({ provider: "codex", reasoning_effort: "max" }));
+      expect(profile.extraFlags).toContain('model_reasoning_effort="high"');
+
+      const hugePrompt = "Check quota 429 handling\n" + "A".repeat(35_000);
+      const res = await adapter.runRepair(hugePrompt, tmpDir, {
+        model: profile.model,
+        extraFlags: profile.extraFlags
+      });
+
+      expect(res.status).toBe("DONE");
+      expect(fs.readFileSync(argsDump, "utf-8")).toContain("--sandbox workspace-write --full-auto --json");
+      expect(fs.readFileSync(argsDump, "utf-8")).toContain('model_reasoning_effort="high"');
+      expect(fs.readFileSync(stdinDump, "utf-8").length).toBeGreaterThan(35_000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

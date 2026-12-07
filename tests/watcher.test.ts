@@ -9,7 +9,9 @@ import {
   saveMachineState,
   updateActiveProject,
   saveGlobalConfig,
-  loadGlobalConfig
+  loadGlobalConfig,
+  tryAcquireRunLock,
+  releaseRunLock
 } from "../src/config/global-store.js";
 
 describe("Watcher & Overlap Prevention", () => {
@@ -153,5 +155,21 @@ describe("Watcher & Overlap Prevention", () => {
 
     const result = await runWatchTick();
     expect(result.action).not.toBe("FAIL_CLOSED_UNKNOWN_RESET");
+  });
+
+  it("prevents concurrent execution via atomic run.lock file even before activeRunPid is stored", async () => {
+    armProject(repoDir);
+    const lock1 = tryAcquireRunLock(process.pid);
+    expect(lock1.acquired).toBe(true);
+
+    // Simulate another process checking/acquiring lock while current process holds it
+    const lock2 = tryAcquireRunLock(process.pid + 1);
+    expect(lock2.acquired).toBe(false);
+    expect(lock2.holderPid).toBe(process.pid);
+
+    releaseRunLock(process.pid);
+    const lock3 = tryAcquireRunLock(process.pid);
+    expect(lock3.acquired).toBe(true);
+    releaseRunLock(process.pid);
   });
 });

@@ -10,7 +10,10 @@ import {
   loadMachineState,
   armProject,
   disarmProject,
-  updateLastKnownUsage
+  updateLastKnownUsage,
+  tryAcquireRunLock,
+  releaseRunLock,
+  updateMachineState
 } from "../config/global-store.js";
 import { type ProviderId, type WetGlobalConfig } from "../config/schema.js";
 import { getAdapter } from "../adapters/registry.js";
@@ -123,9 +126,20 @@ export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
   const topology = classifyTopology(usage.buckets);
   const topologyLabel = formatTopologyLabel(topology.type);
 
-  if (usage.weeklyResetAt && usage.weeklyUsedPct !== null) {
+  if (usage.weeklyResetAt || usage.window5hResetAt || usage.buckets.length > 0) {
+    const resetText = usage.weeklyResetAt
+      ? usage.weeklyResetAt.toLocaleString()
+      : usage.window5hResetAt
+        ? usage.window5hResetAt.toLocaleString()
+        : "window active";
+    const pctText =
+      usage.weeklyUsedPct !== null
+        ? `${usage.weeklyUsedPct}% (remaining ${(100 - usage.weeklyUsedPct).toFixed(0)}%)`
+        : usage.window5hUsedPct !== null
+          ? `${usage.window5hUsedPct}% rolling`
+          : "detected";
     p.note(
-      `Topology: ${pc.magenta(topologyLabel)}\nDetected reset: ${pc.cyan(usage.weeklyResetAt.toLocaleString())}\nQuota used: ${pc.yellow(`${usage.weeklyUsedPct}%`)} (remaining ${(100 - usage.weeklyUsedPct).toFixed(0)}%)`,
+      `Topology: ${pc.magenta(topologyLabel)}\nDetected reset: ${pc.cyan(resetText)}\nQuota used: ${pc.yellow(pctText)}`,
       "Topology and Quota detected successfully ✓"
     );
   } else {
@@ -191,7 +205,7 @@ export async function runFirstRunWizard(): Promise<WetGlobalConfig> {
 
   if (installWatcher) {
     s.start("Installing background watcher...");
-    const res = await installBackgroundWatcher();
+    const res = await installBackgroundWatcher(globalConfig.schedule.watcher_interval_minutes);
     s.stop(res.message);
     if (res.lingerWarning) {
       p.note(res.lingerWarning, "Notice for SSH Sessions");
@@ -215,7 +229,10 @@ export async function runInteractiveMenu(): Promise<void> {
 
   const globalConfig = loadGlobalConfig();
   const machineState = loadMachineState();
-  const adapter = getAdapter(globalConfig.provider, globalConfig);
+  const cwd = process.cwd();
+  const isGit = fs.existsSync(path.join(cwd, ".git"));
+  const projectConfig = fs.existsSync(path.join(cwd, "wet.config.yaml")) ? loadConfig(cwd) : undefined;
+  const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
   const topModel = adapter.getTopModelProfile(globalConfig);
   const watcherStatus = await getWatcherStatus();
 
@@ -254,7 +271,8 @@ export async function runInteractiveMenu(): Promise<void> {
       waveBufferMinutes: globalConfig.schedule.wave_buffer_minutes,
       hardStopBeforeResetMinutes: globalConfig.schedule.hard_stop_before_reset_minutes,
       minTaskReserveMinutes: globalConfig.schedule.min_task_reserve_minutes,
-      quietHours: globalConfig.schedule.quiet_hours
+      quietHours: globalConfig.schedule.quiet_hours,
+      timezone: globalConfig.schedule.timezone
     },
     now
   });
@@ -271,9 +289,6 @@ export async function runInteractiveMenu(): Promise<void> {
       topologyType: topology.type
     })
   );
-
-  const cwd = process.cwd();
-  const isGit = fs.existsSync(path.join(cwd, ".git"));
 
   const action = await p.select({
     message: "What would you like to do?",
@@ -364,11 +379,27 @@ export async function runInteractiveMenu(): Promise<void> {
     }
 
     case "run_now": {
-      p.intro(pc.cyan("Starting immediate session..."));
-      const wetConfig = loadConfig(cwd);
-      const orchestrator = new Orchestrator(wetConfig, adapter);
-      await orchestrator.run({ resume: true });
-      p.outro(pc.green("Session completed!"));
+      const lock = tryAcquireRunLock(process.pid);
+      if (!lock.acquired) {
+        p.note(`Another WorthEveryToken wave is running (PID ${lock.holderPid ?? "unknown"}).`, "Busy");
+        return;
+      }
+      updateMachineState((s) => {
+        s.activeRunPid = process.pid;
+      });
+      try {
+        p.intro(pc.cyan("Starting immediate session..."));
+        const wetConfig = loadConfig(cwd);
+        const runAdapter = getAdapter(globalConfig.provider, globalConfig, wetConfig);
+        const orchestrator = new Orchestrator(wetConfig, runAdapter, globalConfig);
+        await orchestrator.run({ resume: true });
+        p.outro(pc.green("Session completed!"));
+      } finally {
+        updateMachineState((s) => {
+          if (s.activeRunPid === process.pid) s.activeRunPid = null;
+        });
+        releaseRunLock(process.pid);
+      }
       break;
     }
 
@@ -491,7 +522,7 @@ export async function runInteractiveMenu(): Promise<void> {
           `Fallback reset configured: ${globalConfig.schedule.fallback_weekly_reset_day.toUpperCase()} at ${globalConfig.schedule.fallback_weekly_reset_time}`
         );
       } else if (settingChoice === "watcher_install") {
-        const res = await installBackgroundWatcher();
+        const res = await installBackgroundWatcher(globalConfig.schedule.watcher_interval_minutes);
         p.outro(res.message);
       } else if (settingChoice === "watcher_uninstall") {
         const res = await uninstallBackgroundWatcher();

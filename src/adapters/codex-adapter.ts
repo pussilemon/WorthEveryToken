@@ -5,9 +5,10 @@ import {
   type AgentExecutionOptions,
   type ExecutionResult,
   type UsageSnapshot,
-  parseExitSignal,
-  parseDigest,
-  parseUsageText
+  parseUsageText,
+  resolveEffectiveTimeoutMs,
+  buildDeadlineExpiredResult,
+  finalizeAdapterExecution
 } from "./agent-adapter.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
@@ -220,31 +221,16 @@ export class CodexAdapter implements AgentAdapter {
 
     let fullOutput = "";
     let fullStderr = "";
-    let rateLimited = false;
-    let rateLimitReset: string | undefined;
-    let rateLimitType: "5h" | "weekly" | undefined;
 
-    const taskTimeoutMs = (options.timeoutSec ?? 300) * 1000;
-    let effectiveTimeoutMs = taskTimeoutMs;
-    if (options.deadlineAt) {
-      const remainingUntilDeadline = options.deadlineAt.getTime() - Date.now();
-      if (remainingUntilDeadline <= 0) {
-        return {
-          exitCode: 124,
-          status: "FAILED",
-          digest: null,
-          output: "",
-          error: "Process not started: hard deadline already expired",
-          metrics: { durationMs: 0 }
-        };
-      }
-      effectiveTimeoutMs = Math.min(taskTimeoutMs, remainingUntilDeadline);
+    const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? 300, options.deadlineAt);
+    if (timeoutCheck.expired) {
+      return buildDeadlineExpiredResult();
     }
 
     try {
       const subprocess = execa(this.binary, args, {
         cwd: options.cwd,
-        timeout: effectiveTimeoutMs,
+        timeout: timeoutCheck.timeoutMs,
         cleanup: true,
         input,
         env: {
@@ -257,125 +243,41 @@ export class CodexAdapter implements AgentAdapter {
         const str = chunk.toString();
         fullOutput += str;
         options.onChunk?.(str);
-        if (/rate[_\s]limit|429|quota|usage limit|too many requests/i.test(str)) {
-          rateLimited = true;
-          if (/weekly/i.test(str)) rateLimitType = "weekly";
-          else rateLimitType = "5h";
-          const match = str.match(/resets?\s+(?:at\s+|in\s+)?([^\n,.]+)/i);
-          if (match?.[1]) rateLimitReset = match[1].trim();
-        }
       });
 
       subprocess.stderr?.on("data", (chunk: Buffer) => {
         const str = chunk.toString();
         fullStderr += str;
-        if (/rate[_\s]limit|429|quota|usage limit|too many requests/i.test(str)) {
-          rateLimited = true;
-          if (/weekly/i.test(str)) rateLimitType = "weekly";
-          else rateLimitType = "5h";
-          const match = str.match(/resets?\s+(?:at\s+|in\s+)?([^\n,.]+)/i);
-          if (match?.[1]) rateLimitReset = match[1].trim();
-        }
       });
 
       const result = await subprocess;
       const durationMs = Date.now() - startTime;
-
       const extractedText = extractTextFromCodexStream(fullOutput);
 
-      if (rateLimited) {
-        return {
-          exitCode: 429,
-          status: "RATE_LIMITED",
-          digest: null,
-          output: extractedText,
-          error: fullStderr,
-          rateLimitReset,
-          rateLimitType,
-          metrics: { durationMs }
-        };
-      }
-
-      const signal = parseExitSignal(extractedText);
-      const digest = parseDigest(extractedText);
-
-      if (signal.status === "BLOCKED") {
-        return {
-          exitCode: 0,
-          status: "BLOCKED",
-          digest,
-          output: extractedText,
-          blockedReason: signal.reason,
-          metrics: { durationMs }
-        };
-      }
-
-      if (result.exitCode === 0 && signal.status === "DONE") {
-        if (phase === "audit" || phase === "repair" || digest !== null) {
-          return {
-            exitCode: 0,
-            status: "DONE",
-            digest,
-            output: extractedText,
-            metrics: { durationMs }
-          };
-        }
-
-        // Phase === "execute" with missing digest: provide synthetic fallback
-        logger.warn({ taskId: options.taskId }, "Codex finished with status=DONE but missing <WET_DIGEST>. Generating synthetic fallback digest.");
-        return {
-          exitCode: 0,
-          status: "DONE",
-          digest: {
-            files_changed: [],
-            summary: "Completed without structured digest",
-            tests_added: 0,
-            risks: []
-          },
-          output: extractedText,
-          metrics: { durationMs }
-        };
-      }
-
-      return {
-        exitCode: result.exitCode ?? 1,
-        status: "FAILED",
-        digest,
+      return finalizeAdapterExecution({
+        providerName: "Codex",
+        exitCode: result.exitCode,
+        phase,
         output: extractedText,
-        error: signal.status === null ? "Missing <WET_EXIT_SIGNAL status=\"DONE\"/> marker" : fullStderr,
-        metrics: { durationMs }
-      };
+        stderr: fullStderr,
+        durationMs,
+        taskId: options.taskId
+      });
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
       const extractedOutput = extractTextFromCodexStream(fullOutput);
-      const errCombined = `${extractedOutput}\n${fullStderr}\n${err?.stdout ?? ""}\n${err?.stderr ?? ""}\n${err?.message ?? ""}`;
-      const isRateLimit =
-        /rate[_\s]limit|429|quota|usage limit|too many requests/i.test(errCombined) ||
-        err?.exitCode === 429;
+      const errCombined = `${fullStderr}\n${err?.stderr ?? ""}\n${err?.message ?? ""}`;
 
-      if (isRateLimit) {
-        const parsed = parseUsageText(errCombined);
-        const isWeekly = errCombined.toLowerCase().includes("weekly");
-        return {
-          exitCode: 429,
-          status: "RATE_LIMITED",
-          digest: null,
-          output: extractedOutput || errCombined,
-          error: err?.message || "Rate limit reached in codex",
-          rateLimitReset: parsed.window5hResetAt?.toISOString() ?? parsed.weeklyResetAt?.toISOString(),
-          rateLimitType: isWeekly ? "weekly" : "5h",
-          metrics: { durationMs }
-        };
-      }
-
-      return {
+      return finalizeAdapterExecution({
+        providerName: "Codex",
         exitCode: err?.exitCode ?? 1,
-        status: "FAILED",
-        digest: parseDigest(extractedOutput),
-        output: extractedOutput,
-        error: err?.message || String(err),
-        metrics: { durationMs }
-      };
+        phase,
+        output: extractedOutput || `${err?.stdout ?? ""}`,
+        stderr: errCombined,
+        errMessage: err?.message || String(err),
+        durationMs,
+        taskId: options.taskId
+      });
     }
   }
 }

@@ -9,7 +9,7 @@ import {
   hasRecentAiLogWrites,
   checkUserActivity
 } from "../src/scheduler/activity-guard.js";
-import type { WetGlobalConfig } from "../src/config/schema.js";
+import { GlobalConfigSchema, type WetGlobalConfig } from "../src/config/schema.js";
 
 describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
   let tmpRepo: string;
@@ -194,42 +194,92 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       const hasEdits = await hasRecentRepoEdits(tmpRepo, 10);
       expect(hasEdits).toBe(true);
     });
+
+    it("should detect recent edits inside nested subdirectories (src/nested/deep.ts)", async () => {
+      const oldTime = new Date(Date.now() - 3600_000);
+      fs.utimesSync(path.join(tmpRepo, "README.md"), oldTime, oldTime);
+
+      const nestedDir = path.join(tmpRepo, "src", "nested");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      const deepFile = path.join(nestedDir, "deep.ts");
+      fs.writeFileSync(deepFile, "export const v = 1;\n", "utf-8");
+      await execa("git", ["add", "."], { cwd: tmpRepo });
+      await execa("git", ["commit", "-m", "add nested file"], { cwd: tmpRepo });
+      // Explicitly backdate directory mtime (simulating editing an already-committed nested file)
+      fs.utimesSync(path.join(tmpRepo, "src"), oldTime, oldTime);
+      fs.utimesSync(nestedDir, oldTime, oldTime);
+
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(true);
+
+      // Once deepFile itself is old too, repo is idle
+      fs.utimesSync(deepFile, oldTime, oldTime);
+      expect(await hasRecentRepoEdits(tmpRepo, 10)).toBe(false);
+    });
+  });
+
+  describe("multi-provider AI log detection & timezone quiet hours", () => {
+    it("should detect recent AI activity for agy, codex, and gemini logs", () => {
+      const mockHome = fs.mkdtempSync(path.join(os.tmpdir(), "wet-ai-logs-home-"));
+      const spy = vi.spyOn(os, "homedir").mockReturnValue(mockHome);
+      try {
+        // Agy history.jsonl
+        const agyDir = path.join(mockHome, ".gemini", "antigravity-cli");
+        fs.mkdirSync(agyDir, { recursive: true });
+        fs.writeFileSync(path.join(agyDir, "history.jsonl"), '{"display":"hi"}\n', "utf-8");
+        expect(hasRecentAiLogWrites(15, "agy")).toBe(true);
+        expect(hasRecentAiLogWrites(15, "codex")).toBe(false);
+
+        // Codex session log
+        const codexDir = path.join(mockHome, ".codex", "sessions", "2026");
+        fs.mkdirSync(codexDir, { recursive: true });
+        fs.writeFileSync(path.join(codexDir, "rollout.jsonl"), "{}\n", "utf-8");
+        expect(hasRecentAiLogWrites(15, "codex")).toBe(true);
+
+        // Gemini tmp log
+        const geminiDir = path.join(mockHome, ".gemini", "tmp", "hash");
+        fs.mkdirSync(geminiDir, { recursive: true });
+        fs.writeFileSync(path.join(geminiDir, "logs.json"), "[]", "utf-8");
+        expect(hasRecentAiLogWrites(15, "gemini")).toBe(true);
+      } finally {
+        spy.mockRestore();
+        fs.rmSync(mockHome, { recursive: true, force: true });
+      }
+    });
+
+    it("should evaluate isInsideQuietHours honoring explicit IANA timezone (e.g. UTC)", () => {
+      // 2026-11-25T23:30:00Z is Wednesday 23:30 UTC (inside 22:00-08:00 UTC) and Wednesday 18:30 EST (outside)
+      const instant = new Date("2026-11-25T23:30:00Z");
+      expect(
+        isInsideQuietHours(instant, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC" })
+      ).toBe(true);
+      expect(
+        isInsideQuietHours(instant, {
+          enabled: true,
+          start: "22:00",
+          end: "08:00",
+          timezone: "America/New_York"
+        })
+      ).toBe(false);
+    });
   });
 
   describe("checkUserActivity", () => {
-    it("should yield when active repo edits are detected", async () => {
-      fs.writeFileSync(path.join(tmpRepo, "draft.txt"), "Human is typing here...", "utf-8");
-
-      const config: WetGlobalConfig = {
+    const createTestConfig = (): WetGlobalConfig =>
+      GlobalConfigSchema.parse({
         provider: "custom",
-        subscription_tier: "auto",
-        model_override: "auto",
-        reasoning_effort: "max",
         schedule: {
-          window_hours: 5,
-          wave_buffer_minutes: 15,
-          target_weekly_burn_pct: 99,
-          hard_stop_before_reset_minutes: 20,
-          min_task_reserve_minutes: 6,
-          user_idle_minutes: 15,
           quiet_hours: {
-            enabled: false, // Disabled to isolate repo check
+            enabled: false,
             start: "22:00",
             end: "08:00",
             allow_daytime_if_expiring_within_hours: 6
           }
-        },
-        execution: {
-          max_parallel_agents: 1,
-          task_retry_limit: 1,
-          stagnation_timeout_sec: 10,
-          quality_gate_order: ["audit", "test", "lint", "typecheck"]
-        },
-        calibration: {
-          ema_alpha: 0.4,
-          max_weekly_pct_per_wave: 50
         }
-      };
+      });
+
+    it("should yield when active repo edits are detected", async () => {
+      fs.writeFileSync(path.join(tmpRepo, "draft.txt"), "Human is typing here...", "utf-8");
+      const config = createTestConfig();
 
       const result = await checkUserActivity(tmpRepo, "custom", config);
       expect(result.active).toBe(true);
@@ -240,36 +290,7 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       const oldTime = new Date(Date.now() - 3600_000);
       fs.utimesSync(path.join(tmpRepo, "README.md"), oldTime, oldTime);
 
-      const config: WetGlobalConfig = {
-        provider: "custom",
-        subscription_tier: "auto",
-        model_override: "auto",
-        reasoning_effort: "max",
-        schedule: {
-          window_hours: 5,
-          wave_buffer_minutes: 15,
-          target_weekly_burn_pct: 99,
-          hard_stop_before_reset_minutes: 20,
-          min_task_reserve_minutes: 6,
-          user_idle_minutes: 15,
-          quiet_hours: {
-            enabled: false,
-            start: "22:00",
-            end: "08:00",
-            allow_daytime_if_expiring_within_hours: 6
-          }
-        },
-        execution: {
-          max_parallel_agents: 1,
-          task_retry_limit: 1,
-          stagnation_timeout_sec: 10,
-          quality_gate_order: ["audit", "test", "lint", "typecheck"]
-        },
-        calibration: {
-          ema_alpha: 0.4,
-          max_weekly_pct_per_wave: 50
-        }
-      };
+      const config = createTestConfig();
 
       const result = await checkUserActivity(tmpRepo, "custom", config);
       expect(result.active).toBe(false);

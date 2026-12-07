@@ -7,9 +7,10 @@ import {
   type AgentExecutionOptions,
   type ExecutionResult,
   type UsageSnapshot,
-  parseExitSignal,
-  parseDigest,
-  parseUsageText
+  extractTextFromClaudeStream,
+  resolveEffectiveTimeoutMs,
+  buildDeadlineExpiredResult,
+  finalizeAdapterExecution
 } from "./agent-adapter.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
@@ -121,22 +122,26 @@ export function normalizeAgyOutput(rawOutput: string): string {
   // Normalize line endings
   clean = clean.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
 
-  // Check if there is an outer JSON wrapper
+  // Check if there is an outer JSON wrapper (also recovers from PTY 120-column wraps)
   const tryUnwrapJson = (str: string): string | null => {
-    try {
-      const parsed = JSON.parse(str);
-      if (parsed && typeof parsed === "object") {
-        if (typeof parsed.response === "string") return parsed.response;
-        if (typeof parsed.result === "string") return parsed.result;
-        if (typeof parsed.text === "string") return parsed.text;
-        if (typeof parsed.content === "string") return parsed.content;
-        if (typeof parsed.output === "string") return parsed.output;
-        if (parsed.message && typeof parsed.message.content === "string") return parsed.message.content;
+    const parseCandidate = (raw: string): string | null => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.response === "string") return parsed.response;
+          if (typeof parsed.result === "string") return parsed.result;
+          if (typeof parsed.text === "string") return parsed.text;
+          if (typeof parsed.content === "string") return parsed.content;
+          if (typeof parsed.output === "string") return parsed.output;
+          if (parsed.message && typeof parsed.message.content === "string") return parsed.message.content;
+        }
+      } catch {
+        // Not valid JSON as-is
       }
-    } catch {
-      // Not direct JSON
-    }
-    return null;
+      return null;
+    };
+
+    return parseCandidate(str) ?? parseCandidate(str.replace(/\n/g, ""));
   };
 
   const directUnwrap = tryUnwrapJson(clean);
@@ -154,6 +159,12 @@ export function normalizeAgyOutput(rawOutput: string): string {
         return unwrapped;
       }
     }
+  }
+
+  // Support stream-json NDJSON output if enabled
+  const streamExtracted = extractTextFromClaudeStream(clean);
+  if (streamExtracted.text !== clean && streamExtracted.text.trim().length > 0) {
+    return streamExtracted.text;
   }
 
   return clean;
@@ -174,7 +185,18 @@ export class AgyAdapter implements AgentAdapter {
     this.disableSlowMcp = config.disableSlowMcp ?? true;
     this.extraArgs = config.extraArgs ?? ["--output-format", "json"];
     this.wallClockTimeoutSec = config.wallClockTimeoutSec ?? 180;
-    this.silenceWatchdogSec = config.silenceWatchdogSec ?? 60;
+    const isBufferedJson = this.extraArgs.includes("json");
+    const requestedSilence = config.silenceWatchdogSec;
+    // In buffered --output-format json mode, agy emits zero bytes until turn completion;
+    // preserve tight thresholds (< 30s, e.g. unit tests) while preventing false kills at default 60s/90s.
+    this.silenceWatchdogSec =
+      requestedSilence !== undefined
+        ? isBufferedJson && requestedSilence >= 30
+          ? Math.max(requestedSilence, this.wallClockTimeoutSec)
+          : requestedSilence
+        : isBufferedJson
+          ? this.wallClockTimeoutSec
+          : 90;
   }
 
   public async checkInstalled(): Promise<{ available: boolean; version?: string; binaryPath?: string }> {
@@ -313,21 +335,14 @@ export class AgyAdapter implements AgentAdapter {
       env.AGY_HEADLESS = "1";
     }
 
-    let wallClockSec = options.timeoutSec ?? this.wallClockTimeoutSec;
-    if (options.deadlineAt) {
-      const remainingSec = Math.floor((options.deadlineAt.getTime() - Date.now()) / 1000);
-      if (remainingSec <= 0) {
-        return {
-          exitCode: 124,
-          status: "FAILED",
-          digest: null,
-          output: "",
-          error: "Process not started: hard deadline already expired",
-          metrics: { durationMs: 0 }
-        };
-      }
-      wallClockSec = Math.min(wallClockSec, remainingSec);
+    const timeoutCheck = resolveEffectiveTimeoutMs(
+      options.timeoutSec ?? this.wallClockTimeoutSec,
+      options.deadlineAt
+    );
+    if (timeoutCheck.expired) {
+      return buildDeadlineExpiredResult();
     }
+    const wallClockSec = Math.max(1, Math.floor(timeoutCheck.timeoutMs / 1000));
     const silenceSec = this.silenceWatchdogSec;
 
     let rawFullOutput = "";
@@ -412,78 +427,16 @@ export class AgyAdapter implements AgentAdapter {
               });
             }
 
-            // Check rate limits
-            const isRateLimit =
-              normalized.includes("rate limit") ||
-              normalized.includes("429") ||
-              normalized.includes("quota exceeded") ||
-              normalized.includes("RESOURCE_EXHAUSTED");
-
-            if (isRateLimit) {
-              const parsed = parseUsageText(normalized);
-              const isWeekly = normalized.includes("weekly");
-              return resolve({
-                exitCode: 429,
-                status: "RATE_LIMITED",
-                rateLimitType: isWeekly ? "weekly" : "5h",
-                rateLimitReset: parsed.window5hResetAt?.toISOString() ?? parsed.weeklyResetAt?.toISOString(),
-                digest: null,
+            return resolve(
+              finalizeAdapterExecution({
+                providerName: "Agy",
+                exitCode,
+                phase: options.phase,
                 output: normalized,
-                error: "Rate limit reached in agy",
-                metrics: { durationMs }
-              });
-            }
-
-            const signal = parseExitSignal(normalized);
-            const digest = parseDigest(normalized);
-
-            if (signal.status === "BLOCKED") {
-              return resolve({
-                exitCode: 0,
-                status: "BLOCKED",
-                digest,
-                output: normalized,
-                blockedReason: signal.reason,
-                metrics: { durationMs }
-              });
-            }
-
-            if (exitCode === 0 && signal.status === "DONE") {
-              const phase = options.phase ?? "execute";
-              if (phase === "audit" || phase === "repair" || digest !== null) {
-                return resolve({
-                  exitCode: 0,
-                  status: "DONE",
-                  digest,
-                  output: normalized,
-                  metrics: { durationMs }
-                });
-              }
-
-              // Phase === "execute" with missing digest: provide synthetic fallback
-              logger.warn({ taskId: options.taskId }, "Agy finished with status=DONE but missing <WET_DIGEST>. Generating synthetic fallback digest.");
-              return resolve({
-                exitCode: 0,
-                status: "DONE",
-                digest: {
-                  files_changed: [],
-                  summary: "Completed without structured digest",
-                  tests_added: 0,
-                  risks: []
-                },
-                output: normalized,
-                metrics: { durationMs }
-              });
-            }
-
-            return resolve({
-              exitCode: exitCode ?? 1,
-              status: "FAILED",
-              digest,
-              output: normalized,
-              error: `Agy exited with code ${exitCode} without valid completion protocol`,
-              metrics: { durationMs }
-            });
+                durationMs,
+                taskId: options.taskId
+              })
+            );
           });
         } catch (err: any) {
           cleanupTimers();
@@ -504,7 +457,7 @@ export class AgyAdapter implements AgentAdapter {
       const subprocess = execa(this.binary, args, {
         cwd: options.cwd,
         env,
-        timeout: wallClockSec * 1000
+        timeout: timeoutCheck.timeoutMs
       });
 
       subprocess.stdout?.on("data", (chunk: Buffer) => {
@@ -523,91 +476,26 @@ export class AgyAdapter implements AgentAdapter {
       const durationMs = Date.now() - startTime;
       const normalized = normalizeAgyOutput(rawFullOutput);
 
-      const isRateLimit =
-        normalized.includes("rate limit") ||
-        normalized.includes("429") ||
-        normalized.includes("quota exceeded") ||
-        normalized.includes("RESOURCE_EXHAUSTED");
-
-      if (isRateLimit) {
-        const parsed = parseUsageText(normalized);
-        const isWeekly = normalized.includes("weekly");
-        return {
-          exitCode: 429,
-          status: "RATE_LIMITED",
-          rateLimitType: isWeekly ? "weekly" : "5h",
-          rateLimitReset: parsed.window5hResetAt?.toISOString() ?? parsed.weeklyResetAt?.toISOString(),
-          digest: null,
-          output: normalized,
-          error: "Rate limit reached in agy",
-          metrics: { durationMs }
-        };
-      }
-
-      const signal = parseExitSignal(normalized);
-      const digest = parseDigest(normalized);
-
-      if (signal.status === "BLOCKED") {
-        return {
-          exitCode: 0,
-          status: "BLOCKED",
-          digest,
-          output: normalized,
-          blockedReason: signal.reason,
-          metrics: { durationMs }
-        };
-      }
-
-      if (exitCode === 0 && signal.status === "DONE") {
-        const phase = options.phase ?? "execute";
-        if (phase === "audit" || phase === "repair" || digest !== null) {
-          return {
-            exitCode: 0,
-            status: "DONE",
-            digest,
-            output: normalized,
-            metrics: { durationMs }
-          };
-        }
-
-        // Phase === "execute" with missing digest: provide synthetic fallback
-        logger.warn(
-          { taskId: options.taskId },
-          "Agy finished with status=DONE but missing <WET_DIGEST>. Generating synthetic fallback digest."
-        );
-        return {
-          exitCode: 0,
-          status: "DONE",
-          digest: {
-            files_changed: [],
-            summary: "Completed without structured digest",
-            tests_added: 0,
-            risks: []
-          },
-          output: normalized,
-          metrics: { durationMs }
-        };
-      }
-
-      return {
-        exitCode: exitCode ?? 1,
-        status: "FAILED",
-        digest,
+      return finalizeAdapterExecution({
+        providerName: "Agy",
+        exitCode,
+        phase: options.phase,
         output: normalized,
-        error: `Agy exited with code ${exitCode} without valid completion protocol`,
-        metrics: { durationMs }
-      };
+        durationMs,
+        taskId: options.taskId
+      });
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
       const normalized = normalizeAgyOutput(rawFullOutput);
-      return {
-        exitCode: 1,
-        status: "FAILED",
-        digest: null,
+      return finalizeAdapterExecution({
+        providerName: "Agy",
+        exitCode: err?.exitCode ?? 1,
+        phase: options.phase,
         output: normalized,
-        error: err?.message || String(err),
-        metrics: { durationMs }
-      };
+        errMessage: err?.message || String(err),
+        durationMs,
+        taskId: options.taskId
+      });
     }
   }
 

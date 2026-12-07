@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -107,5 +107,46 @@ describe("CalibrationEngine", () => {
     const lookupObserved = engine.getRateForProvider("claude");
     expect(lookupObserved.rate).toBe(8);
     expect(lookupObserved.source).toBe("observed");
+  });
+
+  it("syncExternalBenchmarks validates JSON rates, extracts __NEXT_DATA__, and rejects invalid/NaN values", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          rates: { claude: 13, agy: -5, evil: Number.NaN, bad: 999 }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+    );
+
+    try {
+      await engine.syncExternalBenchmarks("https://mock.local/rates", 0);
+      const cache = engine.loadBenchmarkCache();
+      expect(cache?.rates.claude).toBe(13);
+      expect(cache?.rates.agy).toBeUndefined();
+      expect(cache?.rates.bad).toBeUndefined();
+
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+            props: { pageProps: { rates: { codex: 16 } } }
+          })}</script></html>`,
+          { status: 200, headers: { "content-type": "text/html" } }
+        )
+      );
+
+      await engine.syncExternalBenchmarks("https://mock.local/html", 0);
+      expect(engine.loadBenchmarkCache()?.rates.codex).toBe(16);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("recovers cleanly from corrupted calibration.json and benchmarks-cache.json", () => {
+    fs.writeFileSync(path.join(tmpDir, "calibration.json"), "{corrupt json", "utf-8");
+    fs.writeFileSync(path.join(tmpDir, "benchmarks-cache.json"), "{corrupt json", "utf-8");
+    expect(engine.loadCalibration()).toEqual({ rates: {} });
+    expect(engine.loadBenchmarkCache()).toBeNull();
+    expect(engine.getRateForProvider("claude").source).toBe("preset");
   });
 });

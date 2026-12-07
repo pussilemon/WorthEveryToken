@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import fs from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
@@ -16,7 +16,10 @@ import {
   armProject,
   disarmProject,
   loadGlobalConfig,
-  loadMachineState
+  loadMachineState,
+  tryAcquireRunLock,
+  releaseRunLock,
+  updateMachineState
 } from "./config/global-store.js";
 import { getAdapter } from "./adapters/registry.js";
 import { CalibrationEngine } from "./scheduler/calibration-engine.js";
@@ -33,6 +36,44 @@ import {
 } from "./ui/formatters.js";
 
 const program = new Command();
+
+function parsePositiveInt(val: string): number {
+  const n = Number.parseInt(val, 10);
+  if (!Number.isFinite(n) || n < 1 || !/^\d+$/.test(val.trim())) {
+    throw new InvalidArgumentError(`Must be a positive integer (received "${val}").`);
+  }
+  return n;
+}
+
+function parseNonNegativeFloat(val: string): number {
+  const n = Number.parseFloat(val);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new InvalidArgumentError(`Must be a non-negative number (received "${val}").`);
+  }
+  return n;
+}
+
+async function withRunLock<T>(enabled: boolean, fn: () => Promise<T>): Promise<T> {
+  if (!enabled) {
+    return fn();
+  }
+  const lock = tryAcquireRunLock(process.pid);
+  if (!lock.acquired) {
+    console.error(`Another WorthEveryToken run is active (PID ${lock.holderPid ?? "unknown"}). Aborting.`);
+    process.exit(1);
+  }
+  updateMachineState((s) => {
+    s.activeRunPid = process.pid;
+  });
+  try {
+    return await fn();
+  } finally {
+    updateMachineState((s) => {
+      if (s.activeRunPid === process.pid) s.activeRunPid = null;
+    });
+    releaseRunLock(process.pid);
+  }
+}
 
 program
   .name("wet")
@@ -107,7 +148,8 @@ if (process.argv.length <= 2) {
     .action(async () => {
       try {
         const globalConfig = loadGlobalConfig();
-        const adapter = getAdapter(globalConfig.provider, globalConfig);
+        const projectConfig = fs.existsSync(path.join(process.cwd(), "wet.config.yaml")) ? loadConfig() : undefined;
+        const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
         const topModel = adapter.getTopModelProfile(globalConfig);
         const usage = await adapter.probeUsage();
 
@@ -135,7 +177,8 @@ if (process.argv.length <= 2) {
             waveBufferMinutes: globalConfig.schedule.wave_buffer_minutes,
             hardStopBeforeResetMinutes: globalConfig.schedule.hard_stop_before_reset_minutes,
             minTaskReserveMinutes: globalConfig.schedule.min_task_reserve_minutes,
-            quietHours: globalConfig.schedule.quiet_hours
+            quietHours: globalConfig.schedule.quiet_hours,
+            timezone: globalConfig.schedule.timezone
           },
           now
         });
@@ -173,7 +216,8 @@ if (process.argv.length <= 2) {
     .description("Manage system background watcher service (systemd timer on Linux or cron fallback)")
     .action(async (action) => {
       if (action === "install") {
-        const res = await installBackgroundWatcher();
+        const globalConfig = loadGlobalConfig();
+        const res = await installBackgroundWatcher(globalConfig.schedule.watcher_interval_minutes);
         console.log(`✓ ${res.message}`);
         if (res.lingerWarning) {
           console.log(`\n${res.lingerWarning}`);
@@ -248,25 +292,27 @@ if (process.argv.length <= 2) {
   program
     .command("audit")
     .description("Run Phase 1 read-only codebase audit and generate backlog")
-    .option("--max-tasks <number>", "Maximum number of audit tasks to generate", parseInt)
+    .option("--max-tasks <number>", "Maximum number of audit tasks to generate", parsePositiveInt)
     .action(async (opts) => {
       try {
-        const config = loadConfig();
-        const globalConfig = loadGlobalConfig();
-        const adapter = getAdapter(globalConfig.provider, globalConfig);
-        const orchestrator = new Orchestrator(config, adapter);
-        const backlog = await orchestrator.runAudit(opts.maxTasks);
+        await withRunLock(true, async () => {
+          const config = loadConfig();
+          const globalConfig = loadGlobalConfig();
+          const adapter = getAdapter(globalConfig.provider, globalConfig, config);
+          const orchestrator = new Orchestrator(config, adapter, globalConfig);
+          const backlog = await orchestrator.runAudit(opts.maxTasks);
 
-        console.log("\n--- Generated Backlog ---");
-        console.table(
-          backlog.tasks.map((t) => ({
-            ID: t.id,
-            Severity: t.severity,
-            Category: t.category,
-            Provider: adapter.provider,
-            Title: t.title
-          }))
-        );
+          console.log("\n--- Generated Backlog ---");
+          console.table(
+            backlog.tasks.map((t) => ({
+              ID: t.id,
+              Severity: t.severity,
+              Category: t.category,
+              Provider: adapter.provider,
+              Title: t.title
+            }))
+          );
+        });
       } catch (err: any) {
         console.error("Audit failed:", err.message);
         process.exit(1);
@@ -278,23 +324,26 @@ if (process.argv.length <= 2) {
     .command("run")
     .description("Execute autonomous audit and fix pipeline")
     .option("--dry-run", "Verify plan without executing tasks in worktrees")
-    .option("--workers <number>", "Number of parallel workers", parseInt)
-    .option("--max-budget <usd>", "Max budget in USD", parseFloat)
+    .option("--workers <number>", "Number of parallel workers", parsePositiveInt)
+    .option("--max-budget <usd>", "Max budget in USD", parseNonNegativeFloat)
     .option("--resume", "Resume existing session from .wet/tasks.json")
     .action(async (opts) => {
       try {
-        const config = loadConfig();
-        if (opts.maxBudget) {
-          config.limits.claude_max_session_budget_usd = opts.maxBudget;
-        }
-        const globalConfig = loadGlobalConfig();
-        const adapter = getAdapter(globalConfig.provider, globalConfig);
-        const orchestrator = new Orchestrator(config, adapter);
-        await orchestrator.run({
-          dryRun: opts.dryRun,
-          workers: opts.workers,
-          maxBudget: opts.maxBudget,
-          resume: opts.resume
+        await withRunLock(!opts.dryRun, async () => {
+          const config = loadConfig();
+          if (opts.maxBudget !== undefined) {
+            config.limits.claude_max_session_budget_usd = opts.maxBudget;
+          }
+          const globalConfig = loadGlobalConfig();
+          const adapter = getAdapter(globalConfig.provider, globalConfig, config);
+          const orchestrator = new Orchestrator(config, adapter, globalConfig);
+
+          await orchestrator.run({
+            dryRun: opts.dryRun,
+            workers: opts.workers,
+            maxBudget: opts.maxBudget,
+            resume: opts.resume
+          });
         });
       } catch (err: any) {
         console.error("Execution error:", err.message);
@@ -318,6 +367,9 @@ if (process.argv.length <= 2) {
       console.log(`Active Provider: ${globalConfig.provider}`);
       if (machineState.activeProject) {
         console.log(`Scheduled Project: ${machineState.activeProject.repoName} (${machineState.activeProject.status})`);
+        if (machineState.activeProject.nextWakeAt) {
+          console.log(`Next Wakeup: ${new Date(machineState.activeProject.nextWakeAt).toLocaleString()}`);
+        }
       } else {
         console.log("Scheduled Project: None");
       }
@@ -336,20 +388,36 @@ if (process.argv.length <= 2) {
         console.table([summary]);
       }
 
-      const quotaGuard = new QuotaGuard(
-        {
-          claudeMaxSessionBudgetUsd: config.limits.claude_max_session_budget_usd,
-          stopAtFiveHourQuotaPct: config.limits.stop_at_five_hour_quota_pct,
-          stopAtWeeklyQuotaPct: config.limits.stop_at_weekly_quota_pct
-        },
-        path.join(wetDir, "quota-state.json")
-      );
+      if (globalConfig.provider === "claude") {
+        const quotaGuard = new QuotaGuard(
+          {
+            claudeMaxSessionBudgetUsd: config.limits.claude_max_session_budget_usd,
+            stopAtFiveHourQuotaPct: config.limits.stop_at_five_hour_quota_pct,
+            stopAtWeeklyQuotaPct: config.limits.stop_at_weekly_quota_pct
+          },
+          path.join(wetDir, "quota-state.json")
+        );
 
-      const usage = quotaGuard.scanLogs();
-      console.log("\n=== Quota & Burn Rate ===");
-      console.log(`- Session Cost: $${usage.sessionCostUsd.toFixed(2)} USD (Budget: $${config.limits.claude_max_session_budget_usd.toFixed(2)})`);
-      console.log(`- 5-Hour Window Cost: $${usage.cost5hUsd.toFixed(2)} USD (${usage.tokens5h} tokens)`);
-      console.log(`- 7-Day Window Cost: $${usage.cost7dUsd.toFixed(2)} USD (${usage.tokens7d} tokens)`);
+        const usage = quotaGuard.scanLogs();
+        console.log("\n=== Claude Code JSONL Telemetry ===");
+        console.log(`- Session Cost: $${usage.sessionCostUsd.toFixed(2)} USD (Budget: $${config.limits.claude_max_session_budget_usd.toFixed(2)})`);
+        console.log(`- 5-Hour Window Cost: $${usage.cost5hUsd.toFixed(2)} USD (${usage.tokens5h} tokens)`);
+        console.log(`- 7-Day Window Cost: $${usage.cost7dUsd.toFixed(2)} USD (${usage.tokens7d} tokens)`);
+      } else {
+        console.log("\n=== Quota & Schedule Status ===");
+        if (machineState.lastKnownUsage?.weeklyUsedPct !== null && machineState.lastKnownUsage?.weeklyUsedPct !== undefined) {
+          console.log(`- Last Known Usage: ${machineState.lastKnownUsage.weeklyUsedPct}% (source: ${machineState.lastKnownUsage.source})`);
+        } else {
+          console.log(`- Live Quota Telemetry: Not exposed directly by '${globalConfig.provider}' CLI`);
+        }
+        console.log(
+          `- Fallback Reset Schedule: ${
+            globalConfig.schedule.fallback_schedule_confirmed || !globalConfig.schedule.auto_detect_reset
+              ? `${globalConfig.schedule.fallback_weekly_reset_day.toUpperCase()} at ${globalConfig.schedule.fallback_weekly_reset_time} (${globalConfig.schedule.timezone})`
+              : "Unconfirmed (Fail-Closed active; configure in 'wet' -> Settings)"
+          }`
+        );
+      }
     });
 
   // wet report

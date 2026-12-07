@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { execa } from "execa";
 import { logger } from "../utils/logger.js";
-import { getGlobalWetDir } from "../config/global-store.js";
+import { getGlobalWetDir, loadGlobalConfig } from "../config/global-store.js";
 
 export interface WatcherServiceStatus {
   installed: boolean;
@@ -13,12 +14,29 @@ export interface WatcherServiceStatus {
 }
 
 export function getCliPath(): string {
-  // Finds the path to dist/cli.js
+  // 1. Resolve symlinks from process.argv[1] (handles `npm link` binary like ~/.local/bin/wet -> dist/cli.js)
   const scriptPath = process.argv[1];
-  if (scriptPath && (scriptPath.endsWith("cli.js") || scriptPath.endsWith("cli.ts"))) {
-    return path.resolve(scriptPath);
+  if (scriptPath) {
+    try {
+      const resolved = fs.realpathSync(scriptPath);
+      if (resolved.endsWith("cli.js") || resolved.endsWith("cli.ts")) {
+        return resolved;
+      }
+    } catch {
+      if (scriptPath.endsWith("cli.js") || scriptPath.endsWith("cli.ts")) {
+        return path.resolve(scriptPath);
+      }
+    }
   }
-  // Fallback to local repo dist/cli.js if found
+
+  // 2. Resolve relative to current module (dist/scheduler/service-installer.js -> dist/cli.js)
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const pkgCli = path.resolve(moduleDir, "../cli.js");
+  if (fs.existsSync(pkgCli)) {
+    return pkgCli;
+  }
+
+  // 3. Fallback to local repo dist/cli.js
   const candidate = path.resolve(process.cwd(), "dist/cli.js");
   if (fs.existsSync(candidate)) {
     return candidate;
@@ -28,8 +46,8 @@ export function getCliPath(): string {
 
 export async function isSystemdUserAvailable(): Promise<boolean> {
   try {
-    const { exitCode } = await execa("systemctl", ["--user", "status"], { timeout: 3000 });
-    return exitCode === 0;
+    await execa("systemctl", ["--user", "show-environment"], { timeout: 3000 });
+    return true;
   } catch {
     return false;
   }
@@ -45,11 +63,13 @@ export async function isLingerEnabled(username?: string): Promise<boolean> {
   }
 }
 
-export async function installBackgroundWatcher(): Promise<{
+export async function installBackgroundWatcher(intervalMinutes?: number): Promise<{
   method: "systemd" | "cron";
   message: string;
   lingerWarning?: string;
 }> {
+  const globalCfg = loadGlobalConfig();
+  const interval = Math.max(1, Math.floor(intervalMinutes ?? globalCfg.schedule.watcher_interval_minutes ?? 15));
   const systemdAvailable = await isSystemdUserAvailable();
   const cliPath = getCliPath();
   const nodePath = process.execPath;
@@ -62,23 +82,31 @@ export async function installBackgroundWatcher(): Promise<{
     const servicePath = path.join(userSystemdDir, "wet-watch.service");
     const timerPath = path.join(userSystemdDir, "wet-watch.timer");
 
+    const scheduleRule = interval < 60 && 60 % interval === 0
+      ? `OnCalendar=*:0/${interval}`
+      : `OnUnitActiveSec=${interval}m`;
+
+    const escapedPath = (process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin").replace(/"/g, '\\"');
+    const quoteArg = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
+
     const serviceContent = `[Unit]
 Description=WorthEveryToken Background Watcher
 After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=${nodePath} ${cliPath} watch
-Environment="PATH=${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}"
+ExecStart=${quoteArg(nodePath)} ${quoteArg(cliPath)} watch
+Environment="PATH=${escapedPath}"
 StandardOutput=journal
 StandardError=journal
 `;
 
     const timerContent = `[Unit]
-Description=Run WorthEveryToken Watcher every 15 minutes
+Description=Run WorthEveryToken Watcher every ${interval} minutes
 
 [Timer]
-OnCalendar=*:0/15
+OnActiveSec=1m
+${scheduleRule}
 Persistent=true
 
 [Install]
@@ -97,17 +125,18 @@ WantedBy=timers.target
       lingerWarning = `To keep the timer active after closing your SSH session, run:\n  loginctl enable-linger ${username}`;
     }
 
-    logger.info("Successfully installed wet-watch systemd --user timer");
+    logger.info({ interval }, "Successfully installed wet-watch systemd --user timer");
     return {
       method: "systemd",
-      message: "systemd --user timer installed and enabled (runs every 15 minutes).",
+      message: `systemd --user timer installed and enabled (runs every ${interval} minutes).`,
       lingerWarning
     };
   }
 
   // Fallback to crontab
   const logPath = path.join(getGlobalWetDir(), "watch.log");
-  const cronLine = `*/15 * * * * ${nodePath} ${cliPath} watch >> ${logPath} 2>&1 # wet-watch`;
+  const cronExpr = interval < 60 ? `*/${interval} * * * *` : `0 */${Math.max(1, Math.floor(interval / 60))} * * *`;
+  const cronLine = `${cronExpr} "${nodePath}" "${cliPath}" watch >> "${logPath}" 2>&1 # wet-watch`;
 
   let currentCrontab = "";
   try {

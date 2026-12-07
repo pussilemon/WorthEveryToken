@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import yaml from "yaml";
-import { loadConfig, getWetDir } from "../src/config/loader.js";
+import { loadConfig, getWetDir, autoDetectQualityGates, compilePrompt, loadBacklog, resolvePromptPath } from "../src/config/loader.js";
 
 describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () => {
   let tmpDir: string;
@@ -77,5 +77,78 @@ describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () =
       { name: "typecheck", cmd: "mypy ." },
       { name: "test", cmd: "pytest" }
     ]);
+  });
+
+  it("should auto-detect Go and Rust quality gates and prefer local .venv Python binaries when present", () => {
+    const goDir = path.join(tmpDir, "go-proj");
+    fs.mkdirSync(goDir, { recursive: true });
+    fs.writeFileSync(path.join(goDir, "go.mod"), "module example.com/app\n", "utf-8");
+    expect(autoDetectQualityGates(goDir)).toEqual([
+      { name: "vet", cmd: "go vet ./..." },
+      { name: "test", cmd: "go test ./..." }
+    ]);
+
+    const rustDir = path.join(tmpDir, "rust-proj");
+    fs.mkdirSync(rustDir, { recursive: true });
+    fs.writeFileSync(path.join(rustDir, "Cargo.toml"), '[package]\nname = "app"\n', "utf-8");
+    expect(autoDetectQualityGates(rustDir)).toEqual([
+      { name: "check", cmd: "cargo check" },
+      { name: "test", cmd: "cargo test" }
+    ]);
+
+    const pyVenvDir = path.join(tmpDir, "py-venv");
+    fs.mkdirSync(path.join(pyVenvDir, ".venv", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(pyVenvDir, "pyproject.toml"), '[project]\nname = "py"\n', "utf-8");
+    fs.writeFileSync(path.join(pyVenvDir, ".venv", "bin", "pytest"), "#!/bin/sh\n", { mode: 0o755 });
+    expect(autoDetectQualityGates(pyVenvDir).find((g) => g.name === "test")?.cmd).toBe(".venv/bin/pytest");
+  });
+
+  it("should safely compile prompts containing $& / $$ without corruption and handle corrupt tasks.json", () => {
+    const tplPath = path.join(tmpDir, "tpl.md");
+    fs.writeFileSync(tplPath, "Diff:\n{{GIT_DIFF}}\nId: {{TASK_ID}}", "utf-8");
+    const compiled = compilePrompt(tplPath, {
+      GIT_DIFF: "+ const price = '$$100' + '$&' + '{{TASK_ID}}';",
+      TASK_ID: "T-007"
+    });
+    expect(compiled).toContain("$$100");
+    expect(compiled).toContain("$&");
+    expect(compiled).toContain("{{TASK_ID}}"); // single-pass guarantees GIT_DIFF value isn't re-substituted
+    expect(compiled).toContain("Id: T-007");
+
+    const corruptBacklogPath = path.join(tmpDir, "tasks.json");
+    fs.writeFileSync(corruptBacklogPath, "{ invalid json truncated...", "utf-8");
+    expect(loadBacklog(corruptBacklogPath)).toBeNull();
+  });
+
+  it("preserves explicit quality_gates.commands in wet.config.yaml even when auto_detect is omitted", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({ name: "app", scripts: { test: "vitest run", typecheck: "tsc --noEmit" } }),
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "wet.config.yaml"),
+      yaml.stringify({
+        quality_gates: {
+          commands: [{ name: "custom-check", cmd: "echo explicit-gate" }]
+        }
+      }),
+      "utf-8"
+    );
+
+    const cfg = loadConfig(tmpDir);
+    expect(cfg.quality_gates.commands).toEqual([{ name: "custom-check", cmd: "echo explicit-gate" }]);
+  });
+
+  it("resolves package prompts even when process.cwd() points outside the repository", () => {
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(tmpDir);
+      const resolved = resolvePromptPath("prompts/phase2-execute.md");
+      expect(fs.existsSync(resolved)).toBe(true);
+      expect(resolved).toContain(path.join("prompts", "phase2-execute.md"));
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });

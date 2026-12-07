@@ -1,4 +1,13 @@
 import { z } from "zod";
+import path from "node:path";
+
+export function isSafeRepoRelativePath(targetPath: string): boolean {
+  if (!targetPath || targetPath.includes("\0")) return false;
+  if (path.isAbsolute(targetPath) || path.win32.isAbsolute(targetPath)) return false;
+  const normalized = path.posix.normalize(targetPath.replace(/\\/g, "/"));
+  if (normalized === ".." || normalized.startsWith("../")) return false;
+  return true;
+}
 
 // Provider IDs
 export const ProviderIdSchema = z.enum(["claude", "codex", "agy", "gemini", "custom"]);
@@ -184,7 +193,14 @@ export const TaskSchema = z.object({
   category: TaskCategorySchema,
   severity: TaskSeveritySchema,
   assigned_agent: AgentTypeSchema.optional().default("claude"),
-  target_files: z.array(z.string()).min(1).max(6),
+  target_files: z
+    .array(
+      z.string().refine(isSafeRepoRelativePath, {
+        message: "Target file must be a relative path confined to the repository"
+      })
+    )
+    .min(1)
+    .max(6),
   depends_on: z.array(z.string()).default([]),
   description: z.string().min(20),
   acceptance_criteria: z.array(z.string()).min(1),

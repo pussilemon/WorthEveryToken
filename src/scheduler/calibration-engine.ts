@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ProviderId } from "../config/schema.js";
 import { getGlobalWetDir } from "../config/global-store.js";
 import { logger } from "../utils/logger.js";
+import { writeFileAtomic } from "../utils/fs.js";
 
 export interface CalibrationEntry {
   weeklyPctPer5hWave: number;
@@ -144,7 +145,18 @@ export class CalibrationEngine {
     }
     try {
       const raw = fs.readFileSync(this.calibrationPath, "utf-8");
-      return JSON.parse(raw) as CalibrationData;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || typeof parsed.rates !== "object") {
+        return { rates: {} };
+      }
+      const cleanRates: Record<string, CalibrationEntry> = {};
+      for (const [k, v] of Object.entries(parsed.rates as Record<string, any>)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        if (v && typeof v.weeklyPctPer5hWave === "number" && Number.isFinite(v.weeklyPctPer5hWave) && v.weeklyPctPer5hWave > 0) {
+          cleanRates[k] = v as CalibrationEntry;
+        }
+      }
+      return { rates: cleanRates };
     } catch (err) {
       logger.debug({ err }, "Could not read calibration.json, using defaults");
       return { rates: {} };
@@ -153,9 +165,7 @@ export class CalibrationEngine {
 
   public saveCalibration(data: CalibrationData): void {
     try {
-      const dir = path.dirname(this.calibrationPath);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(this.calibrationPath, JSON.stringify(data, null, 2), "utf-8");
+      writeFileAtomic(this.calibrationPath, JSON.stringify(data, null, 2));
     } catch (err) {
       logger.warn({ err }, "Failed to write calibration.json");
     }
@@ -167,7 +177,18 @@ export class CalibrationEngine {
     }
     try {
       const raw = fs.readFileSync(this.cachePath, "utf-8");
-      return JSON.parse(raw) as BenchmarkCache;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || typeof parsed.fetchedAt !== "string" || typeof parsed.rates !== "object") {
+        return null;
+      }
+      const cleanRates: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed.rates as Record<string, unknown>)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        if (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 100) {
+          cleanRates[k] = v;
+        }
+      }
+      return { fetchedAt: parsed.fetchedAt, rates: cleanRates };
     } catch {
       return null;
     }
@@ -175,12 +196,22 @@ export class CalibrationEngine {
 
   public saveBenchmarkCache(cache: BenchmarkCache): void {
     try {
-      const dir = path.dirname(this.cachePath);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(this.cachePath, JSON.stringify(cache, null, 2), "utf-8");
+      writeFileAtomic(this.cachePath, JSON.stringify(cache, null, 2));
     } catch (err) {
       logger.debug({ err }, "Failed to write benchmarks-cache.json");
     }
+  }
+
+  private sanitizeExternalRates(rawRates: unknown): Record<string, number> {
+    const clean: Record<string, number> = {};
+    if (!rawRates || typeof rawRates !== "object") return clean;
+    for (const [k, v] of Object.entries(rawRates as Record<string, unknown>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      if (typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 100) {
+        clean[k] = v;
+      }
+    }
+    return clean;
   }
 
   public async syncExternalBenchmarks(
@@ -212,19 +243,14 @@ export class CalibrationEngine {
 
       if (contentType.includes("application/json")) {
         const json = (await res.json()) as any;
-        if (json && typeof json.rates === "object") {
-          rates = json.rates;
-        }
+        rates = this.sanitizeExternalRates(json?.rates);
       } else {
         const html = await res.text();
-        // Defensive regex extraction if structured table or json snippet present
         const jsonMatch = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
         if (jsonMatch?.[1]) {
           try {
             const data = JSON.parse(jsonMatch[1]);
-            if (data?.props?.pageProps?.rates) {
-              rates = data.props.pageProps.rates;
-            }
+            rates = this.sanitizeExternalRates(data?.props?.pageProps?.rates);
           } catch {
             // Ignore
           }

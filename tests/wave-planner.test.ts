@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { computeWavePlan } from "../src/scheduler/wave-planner.js";
+import { computeWavePlan, computeExecutionPlan } from "../src/scheduler/wave-planner.js";
+import { classifyTopology } from "../src/scheduler/quota-topology.js";
 
 describe("WavePlanner", () => {
   const weeklyResetAt = new Date("2026-11-30T08:00:00.000Z"); // Monday 08:00 UTC
@@ -112,5 +113,120 @@ describe("WavePlanner", () => {
 
     expect(plan.action).toBe("QUOTA_ALREADY_BURNED");
     expect(plan.wavesNeeded).toBe(0);
+  });
+
+  it("enforces FAIL_CLOSED_UNKNOWN_RESET on UNKNOWN topology", () => {
+    const now = new Date("2026-12-07T10:00:00.000Z");
+    const plan = computeExecutionPlan({
+      topology: classifyTopology([]),
+      calibration: { primaryPctPerSubWindow: 10 },
+      config: {},
+      now
+    });
+
+    expect(plan.action).toBe("FAIL_CLOSED_UNKNOWN_RESET");
+    expect(plan.nextWakeAt).toBeNull();
+  });
+
+  it("handles ROLLING_ONLY saturated window and timezone-aware quiet hours accurately", () => {
+    const rollingReset = new Date("2026-12-07T19:00:00.000Z");
+    const daytimeNow = new Date("2026-12-07T14:00:00.000Z");
+
+    // 1. Saturated rolling window -> WAIT_WINDOW_UNLOCK
+    const satTopo = classifyTopology([
+      {
+        id: "rolling_5h",
+        role: "sub_window",
+        scope: "account",
+        model: null,
+        windowType: "rolling",
+        durationHours: 5,
+        usedPct: 99,
+        resetAt: rollingReset.toISOString(),
+        confidence: "high"
+      }
+    ]);
+    const satPlan = computeExecutionPlan({
+      topology: satTopo,
+      calibration: { primaryPctPerSubWindow: 10 },
+      config: { timezone: "UTC", hardStopBeforeResetMinutes: 10 },
+      now: daytimeNow
+    });
+    expect(satPlan.action).toBe("WAIT_WINDOW_UNLOCK");
+    expect(satPlan.nextWakeAt?.toISOString()).toBe("2026-12-07T19:02:00.000Z");
+
+    // 2. Active rolling quota during daytime with quietHours enabled (UTC) -> WAIT_UNTIL_START until 22:00Z
+    const availTopo = classifyTopology([
+      {
+        id: "rolling_5h",
+        role: "sub_window",
+        scope: "account",
+        model: null,
+        windowType: "rolling",
+        durationHours: 5,
+        usedPct: 25,
+        resetAt: rollingReset.toISOString(),
+        confidence: "high"
+      }
+    ]);
+    const quietPlan = computeExecutionPlan({
+      topology: availTopo,
+      calibration: { primaryPctPerSubWindow: 10 },
+      config: {
+        timezone: "UTC",
+        hardStopBeforeResetMinutes: 10,
+        quietHours: { enabled: true, start: "22:00", end: "08:00" }
+      },
+      now: daytimeNow
+    });
+    expect(quietPlan.action).toBe("WAIT_UNTIL_START");
+    expect(quietPlan.nextWakeAt?.toISOString()).toBe("2026-12-07T22:00:00.000Z");
+    expect(quietPlan.hardStopAt.toISOString()).toBe("2026-12-07T18:50:00.000Z");
+  });
+
+  it("allows daytime execution in TWO_TIER_WINDOW when reset is within allow_daytime_if_expiring_within_hours", () => {
+    const resetSoon = new Date("2026-12-07T17:00:00.000Z"); // 3 hours away
+    const now = new Date("2026-12-07T14:00:00.000Z");
+    const topo = classifyTopology([
+      {
+        id: "weekly_all",
+        role: "primary",
+        scope: "account",
+        model: null,
+        windowType: "fixed",
+        durationHours: 168,
+        usedPct: 70,
+        resetAt: resetSoon.toISOString(),
+        confidence: "high"
+      },
+      {
+        id: "rolling_5h",
+        role: "sub_window",
+        scope: "account",
+        model: null,
+        windowType: "rolling",
+        durationHours: 5,
+        usedPct: 10,
+        resetAt: new Date("2026-12-07T18:00:00.000Z").toISOString(),
+        confidence: "high"
+      }
+    ]);
+
+    const plan = computeExecutionPlan({
+      topology: topo,
+      calibration: { primaryPctPerSubWindow: 15 },
+      config: {
+        timezone: "UTC",
+        quietHours: {
+          enabled: true,
+          start: "22:00",
+          end: "08:00",
+          allow_daytime_if_expiring_within_hours: 6
+        }
+      },
+      now
+    });
+
+    expect(plan.action).toBe("START_WAVE_NOW");
   });
 });

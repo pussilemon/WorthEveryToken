@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { getAdapter } from "../src/adapters/registry.js";
 import { parseUsageText } from "../src/adapters/agent-adapter.js";
-import type { ProviderId } from "../src/config/schema.js";
+import { ConfigSchema, GlobalConfigSchema, type ProviderId } from "../src/config/schema.js";
 
 describe("Universal Adapter Registry & Usage Parsing", () => {
   const providers: ProviderId[] = ["claude", "codex", "agy", "gemini", "custom"];
@@ -62,5 +62,41 @@ describe("Universal Adapter Registry & Usage Parsing", () => {
     expect(parsed.weeklyResetAt).toBeNull();
     expect(parsed.window5hUsedPct).toBeNull();
     expect(parsed.window5hResetAt).toBeNull();
+  });
+
+  it("correctly inverts 'remaining' / 'left' percentages to consumed percentages", () => {
+    const snippet = `
+      5-hour limit: 70% remaining · Resets in 1h 30m
+      Weekly limit: 85% left · Resets Nov 30, 8:00 AM
+    `;
+    const now = new Date("2026-11-25T10:00:00Z");
+    const parsed = parseUsageText(snippet, { now, timeZone: "UTC" });
+
+    expect(parsed.window5hUsedPct).toBe(30);
+    expect(parsed.weeklyUsedPct).toBe(15);
+    expect(parsed.weeklyResetAt?.toISOString()).toBe("2026-11-30T08:00:00.000Z");
+  });
+
+  it("parses modern model bucket limits (e.g. claude-opus-4-6, gemini-4-hydrogen-xhigh)", () => {
+    const snippet = `
+      claude-opus-4-6: 80% used
+      claude-sonnet-4-6: 25% remaining
+      gemini-4-hydrogen-xhigh: 15% used
+    `;
+    const parsed = parseUsageText(snippet);
+    expect(parsed.buckets.length).toBe(3);
+    expect(parsed.buckets.find((b) => b.model === "claude-opus-4-6")?.usedPct).toBe(80);
+    expect(parsed.buckets.find((b) => b.model === "claude-sonnet-4-6")?.usedPct).toBe(75);
+    expect(parsed.buckets.find((b) => b.model === "gemini-4-hydrogen-xhigh")?.usedPct).toBe(15);
+  });
+
+  it("wires GlobalConfig and project WetConfig overrides through getAdapter", () => {
+    const globalCfg = GlobalConfigSchema.parse({ model_override: "custom-model-override" });
+    const projectCfg = ConfigSchema.parse({
+      claude: { binary: "/custom/claude", model: "sonnet", audit_model: "opus-custom" }
+    });
+
+    const claude = getAdapter("claude", globalCfg, projectCfg);
+    expect(claude.getTopModelProfile(globalCfg).model).toBe("custom-model-override");
   });
 });

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Backlog } from "../config/schema.js";
+import { writeFileAtomic } from "../utils/fs.js";
 
 export interface ReportData {
   auditBranch: string;
@@ -85,13 +86,19 @@ export class Reporter {
   }
 
   public static saveReport(data: ReportData, outputDir = ".wet"): string {
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const filename = `REPORT-${dateStr}.md`;
-    const fullPath = path.join(outputDir, filename);
+    const now = new Date();
+    const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
+    const baseFilename = `REPORT-${dateStr}.md`;
+    let fullPath = path.join(outputDir, baseFilename);
+
+    if (fs.existsSync(fullPath)) {
+      const timeStr = now.toISOString().slice(11, 19).replace(/:/g, "");
+      fullPath = path.join(outputDir, `REPORT-${dateStr}-${timeStr}.md`);
+    }
 
     fs.mkdirSync(outputDir, { recursive: true });
     const content = this.generateMarkdown(data);
-    fs.writeFileSync(fullPath, content, "utf-8");
+    writeFileAtomic(fullPath, content);
     return fullPath;
   }
 }

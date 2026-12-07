@@ -65,7 +65,7 @@ describe("Zero-Touch Git Invisibility (src/git/git-manager.ts)", () => {
     const task: Task = {
       id: "T-001",
       title: "Add zero-touch feature",
-      category: "feature",
+      category: "test_coverage",
       severity: "medium",
       assigned_agent: "claude",
       target_files: ["src/feature.ts"],

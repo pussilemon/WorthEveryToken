@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ConfigSchema } from "../src/config/schema.js";
+import { ConfigSchema, TaskSchema } from "../src/config/schema.js";
 
 describe("ConfigSchema", () => {
   it("should parse an empty object and populate all full defaults", () => {
@@ -40,5 +40,22 @@ describe("ConfigSchema", () => {
     expect(config.limits.claude_max_session_budget_usd).toBe(25.0); // Default preserved
     expect(config.project.base_branch).toBe("main"); // Default preserved
     expect(config.claude.model).toBe("sonnet"); // Default preserved
+  });
+
+  it("should reject path traversal and absolute paths in TaskSchema.target_files", () => {
+    const baseTask = {
+      id: "T-001",
+      title: "Security check task",
+      category: "security" as const,
+      severity: "critical" as const,
+      description: "Validate path safety across target files array",
+      acceptance_criteria: ["No path traversal"],
+      estimated_complexity: "small" as const
+    };
+
+    expect(TaskSchema.safeParse({ ...baseTask, target_files: ["src/auth.ts"] }).success).toBe(true);
+    expect(TaskSchema.safeParse({ ...baseTask, target_files: ["../../.ssh/authorized_keys"] }).success).toBe(false);
+    expect(TaskSchema.safeParse({ ...baseTask, target_files: ["/etc/passwd"] }).success).toBe(false);
+    expect(TaskSchema.safeParse({ ...baseTask, target_files: ["a\\..\\..\\secret"] }).success).toBe(false);
   });
 });

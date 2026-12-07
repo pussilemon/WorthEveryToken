@@ -368,12 +368,16 @@ describe("QuotaTopology Engine", () => {
       // Short seconds wait
       const r1 = classifyRateLimitError("Rate limit exceeded. Please retry in 45s.", null, now);
       expect(r1.type).toBe("TRANSIENT_THROTTLE");
-      expect(r1.backoffSec).toBe(45);
+      if (r1.type === "TRANSIENT_THROTTLE") {
+        expect(r1.backoffSec).toBe(45);
+      }
 
       // Overloaded message
       const r2 = classifyRateLimitError("Server overloaded. Please retry later.", null, now);
       expect(r2.type).toBe("TRANSIENT_THROTTLE");
-      expect(r2.backoffSec).toBe(30);
+      if (r2.type === "TRANSIENT_THROTTLE") {
+        expect(r2.backoffSec).toBe(30);
+      }
 
       // RPM exceeded
       const r3 = classifyRateLimitError("Requests Per Minute (RPM) exceeded. Please slow down.", null, now);
@@ -385,12 +389,16 @@ describe("QuotaTopology Engine", () => {
 
       const r1 = classifyRateLimitError("You have reached your 5-hour limit. Try again in 3 hours.", null, now);
       expect(r1.type).toBe("SUB_WINDOW_EXHAUSTED");
-      expect(r1.subWindowDurationHours).toBe(3);
+      if (r1.type === "SUB_WINDOW_EXHAUSTED") {
+        expect(r1.subWindowDurationHours).toBe(3);
+      }
 
       const futureReset = new Date("2026-11-20T16:00:00Z"); // 4 hours later
       const r2 = classifyRateLimitError("Usage limit reached. Resets at 16:00.", futureReset, now);
       expect(r2.type).toBe("SUB_WINDOW_EXHAUSTED");
-      expect(r2.subWindowDurationHours).toBe(4);
+      if (r2.type === "SUB_WINDOW_EXHAUSTED") {
+        expect(r2.subWindowDurationHours).toBe(4);
+      }
     });
 
     it("should classify PRIMARY_QUOTA_EXHAUSTED for long waits (> 12h) or explicit weekly messages", () => {
@@ -524,6 +532,45 @@ describe("QuotaTopology Engine", () => {
       const resetTime = new Date(topology.primaryBucket!.resetAt!).getTime();
       const expectedHardStop = resetTime - 20 * 60 * 1000;
       expect(plan.hardStopAt.getTime()).toBe(expectedHardStop);
+    });
+
+    it("should compute fallback reset accurately across non-local timezones (UTC & America/New_York)", () => {
+      const wed = new Date("2026-11-25T15:00:00Z"); // Wednesday
+      const nextMonUtc = calculateNextFallbackReset(wed, "mon", "08:00", "UTC");
+      expect(nextMonUtc.toISOString()).toBe("2026-11-30T08:00:00.000Z");
+
+      // Nov 30 is EST (UTC-5): 08:00 EST === 13:00 UTC
+      const nextMonNy = calculateNextFallbackReset(wed, "mon", "08:00", "America/New_York");
+      expect(nextMonNy.toISOString()).toBe("2026-11-30T13:00:00.000Z");
+    });
+
+    it("should rank 2026 flagship models highest in MULTI_BUCKET_CASCADE", () => {
+      const topo = classifyTopology([
+        {
+          id: "sonnet",
+          role: "primary",
+          scope: "model",
+          model: "claude-sonnet-4-6",
+          windowType: "fixed",
+          durationHours: 168,
+          usedPct: 10,
+          resetAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+          confidence: "high"
+        },
+        {
+          id: "xhigh",
+          role: "primary",
+          scope: "model",
+          model: "gemini-4-hydrogen-xhigh",
+          windowType: "fixed",
+          durationHours: 168,
+          usedPct: 20,
+          resetAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+          confidence: "high"
+        }
+      ]);
+      expect(topo.type).toBe("MULTI_BUCKET_CASCADE");
+      expect(topo.modelBuckets[0]?.model).toBe("gemini-4-hydrogen-xhigh");
     });
   });
 });

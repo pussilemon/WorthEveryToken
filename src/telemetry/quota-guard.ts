@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { logger } from "../utils/logger.js";
+import { writeFileAtomic } from "../utils/fs.js";
 
 export interface QuotaUsageEvent {
   ts: number;
@@ -73,9 +74,7 @@ export class QuotaGuard {
 
   public saveState(): void {
     try {
-      const dir = path.dirname(this.stateFilePath);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(this.stateFilePath, JSON.stringify(this.state, null, 2), "utf-8");
+      writeFileAtomic(this.stateFilePath, JSON.stringify(this.state, null, 2));
     } catch (err) {
       logger.warn({ err }, "Failed to save quota state file");
     }
@@ -91,7 +90,13 @@ export class QuotaGuard {
       for (const file of jsonlFiles) {
         try {
           const stat = fs.statSync(file);
-          const lastOffset = this.state.fileOffsets[file] ?? 0;
+          let lastOffset = this.state.fileOffsets[file] ?? 0;
+
+          // Handle log truncation / rotation gracefully
+          if (stat.size < lastOffset) {
+            lastOffset = 0;
+            this.state.fileOffsets[file] = 0;
+          }
 
           if (stat.size <= lastOffset) {
             continue;
@@ -103,9 +108,16 @@ export class QuotaGuard {
           fs.readSync(fd, buffer, 0, bufferSize, lastOffset);
           fs.closeSync(fd);
 
-          this.state.fileOffsets[file] = stat.size;
+          // Advance offset only through the last complete newline byte so partial writes/UTF-8 aren't dropped
+          const lastNewlineByte = buffer.lastIndexOf(0x0a);
+          if (lastNewlineByte === -1) {
+            continue;
+          }
 
-          const lines = buffer.toString("utf-8").split("\n");
+          const completeSlice = buffer.subarray(0, lastNewlineByte + 1);
+          this.state.fileOffsets[file] = lastOffset + completeSlice.length;
+
+          const lines = completeSlice.toString("utf-8").split("\n");
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;

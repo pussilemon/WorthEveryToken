@@ -1,5 +1,6 @@
 import type { QuotaTopology } from "./quota-topology.js";
 import { isInsideQuietHours, type QuietHoursOptions } from "./activity-guard.js";
+import { getZonedDateParts, zonedWallTimeToUtc } from "../utils/time.js";
 
 export interface WavePlannerConfig {
   targetWeeklyBurnPct: number;
@@ -8,6 +9,7 @@ export interface WavePlannerConfig {
   hardStopBeforeResetMinutes: number;
   minTaskReserveMinutes?: number;
   quietHours?: QuietHoursOptions;
+  timezone?: string;
 }
 
 export type WaveAction =
@@ -341,13 +343,34 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     const sub = topology.subWindowBucket ?? topology.buckets[0]!;
     const remainingPct = Math.max(0, targetBurn - sub.usedPct);
 
+    const hasFutureReset = Boolean(sub.resetAt && new Date(sub.resetAt).getTime() > now.getTime());
+    const rollingHardStop = hasFutureReset
+      ? new Date(Math.max(now.getTime() + 60_000, new Date(sub.resetAt!).getTime() - hardStopMins * 60_000))
+      : new Date(now.getTime() + Math.max(1, sub.durationHours) * 3600_000);
+
+    // Saturated rolling sub-window with a known future reset waits for window unlock
+    if (sub.usedPct >= 98 && hasFutureReset) {
+      const subReset = new Date(sub.resetAt!);
+      return {
+        action: "WAIT_WINDOW_UNLOCK",
+        wavesNeeded: 1,
+        remainingPct,
+        plannedStartAt: now,
+        hardStopAt: rollingHardStop,
+        nextWakeAt: new Date(subReset.getTime() + 2 * 60_000),
+        waveIndex: 1,
+        timeline: [],
+        summary: `Rolling sub-window saturated (${sub.usedPct}%). Waiting unlock at ${subReset.toLocaleTimeString()}.`
+      };
+    }
+
     if (remainingPct <= 1) {
       return {
         action: "QUOTA_ALREADY_BURNED",
         wavesNeeded: 0,
         remainingPct,
         plannedStartAt: now,
-        hardStopAt: new Date(now.getTime() + 24 * 3600_000),
+        hardStopAt: rollingHardStop,
         nextWakeAt: null,
         waveIndex: 0,
         timeline: [],
@@ -355,37 +378,25 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       };
     }
 
-    const quietHours = input.config.quietHours ?? {
-      enabled: true,
-      start: "01:00",
-      end: "07:00",
-      allowDaytimeIfExpiringWithinHours: 6
+    const quietHours: QuietHoursOptions = {
+      ...(input.config.quietHours ?? {
+        enabled: true,
+        start: "01:00",
+        end: "07:00",
+        allowDaytimeIfExpiringWithinHours: 6
+      }),
+      timezone: input.config.quietHours?.timezone ?? input.config.timezone ?? "local"
     };
 
     const inQuietHours = isInsideQuietHours(now, quietHours);
 
     if (inQuietHours) {
-      if (sub.usedPct >= 98 && sub.resetAt && new Date(sub.resetAt).getTime() > now.getTime()) {
-        const nextWake = new Date(new Date(sub.resetAt).getTime() + 2 * 60_000);
-        return {
-          action: "WAIT_WINDOW_UNLOCK",
-          wavesNeeded: 1,
-          remainingPct,
-          plannedStartAt: now,
-          hardStopAt: new Date(now.getTime() + 6 * 3600_000),
-          nextWakeAt: nextWake,
-          waveIndex: 1,
-          timeline: [],
-          summary: `Rolling sub-window saturated. Waiting unlock at ${new Date(sub.resetAt).toLocaleTimeString()}.`
-        };
-      }
-
       return {
         action: "START_WAVE_NOW",
         wavesNeeded: 1,
         remainingPct,
         plannedStartAt: now,
-        hardStopAt: new Date(now.getTime() + 6 * 3600_000),
+        hardStopAt: rollingHardStop,
         nextWakeAt: null,
         waveIndex: 1,
         timeline: [],
@@ -393,13 +404,23 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       };
     }
 
+    const [startHStr, startMStr] = quietHours.start.split(":");
+    const startH = parseInt(startHStr ?? "22", 10);
+    const startM = parseInt(startMStr ?? "0", 10);
+    const tz = quietHours.timezone ?? "local";
+    const nowParts = getZonedDateParts(now, tz);
+    let nextQuietStart = zonedWallTimeToUtc(nowParts.year, nowParts.month, nowParts.day, startH, startM, tz);
+    if (nextQuietStart.getTime() <= now.getTime()) {
+      nextQuietStart = zonedWallTimeToUtc(nowParts.year, nowParts.month, nowParts.day + 1, startH, startM, tz);
+    }
+
     return {
       action: "WAIT_UNTIL_START",
       wavesNeeded: 1,
       remainingPct,
-      plannedStartAt: now,
-      hardStopAt: new Date(now.getTime() + 24 * 3600_000),
-      nextWakeAt: null,
+      plannedStartAt: nextQuietStart,
+      hardStopAt: rollingHardStop,
+      nextWakeAt: nextQuietStart,
       waveIndex: 1,
       timeline: [],
       summary: "Outside quiet hours slot for rolling-only quota. Standing by."

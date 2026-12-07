@@ -4,12 +4,12 @@ import {
   type AgentExecutionOptions,
   type ExecutionResult,
   type UsageSnapshot,
-  parseExitSignal,
-  parseDigest,
-  parseUsageText
+  parseUsageText,
+  resolveEffectiveTimeoutMs,
+  buildDeadlineExpiredResult,
+  finalizeAdapterExecution
 } from "./agent-adapter.js";
 import type { CustomProviderConfig, WetGlobalConfig } from "../config/schema.js";
-import { logger } from "../utils/logger.js";
 
 export class CustomAdapter implements AgentAdapter {
   public readonly provider = "custom" as const;
@@ -44,12 +44,9 @@ export class CustomAdapter implements AgentAdapter {
   public async probeUsage(): Promise<UsageSnapshot> {
     const startTime = Date.now();
     let snippet = "";
-    if (this.config.usage_cmd) {
+    if (this.config.usage_cmd && this.config.usage_cmd.trim().length > 0) {
       try {
-        const parts = this.config.usage_cmd.split(" ");
-        const cmd = parts[0]!;
-        const args = parts.slice(1);
-        const { stdout } = await execa(cmd, args, { timeout: 8000 });
+        const { stdout } = await execa(this.config.usage_cmd, { shell: true, timeout: 8000 });
         snippet = stdout;
       } catch {
         // Fallback
@@ -73,7 +70,7 @@ export class CustomAdapter implements AgentAdapter {
     if (!args || !Array.isArray(args)) {
       return ["-p", prompt];
     }
-    return args.map((arg) => (arg.includes("{{PROMPT}}") ? arg.replace("{{PROMPT}}", prompt) : arg));
+    return args.map((arg) => (arg.includes("{{PROMPT}}") ? arg.replace("{{PROMPT}}", () => prompt) : arg));
   }
 
   public async runAudit(prompt: string, workdir: string, options: AgentExecutionOptions = {}): Promise<ExecutionResult> {
@@ -97,27 +94,15 @@ export class CustomAdapter implements AgentAdapter {
     let fullOutput = "";
     let fullStderr = "";
 
-    const taskTimeoutMs = (options.timeoutSec ?? 300) * 1000;
-    let effectiveTimeoutMs = taskTimeoutMs;
-    if (options.deadlineAt) {
-      const remainingUntilDeadline = options.deadlineAt.getTime() - Date.now();
-      if (remainingUntilDeadline <= 0) {
-        return {
-          exitCode: 124,
-          status: "FAILED",
-          digest: null,
-          output: "",
-          error: "Process not started: hard deadline already expired",
-          metrics: { durationMs: 0 }
-        };
-      }
-      effectiveTimeoutMs = Math.min(taskTimeoutMs, remainingUntilDeadline);
+    const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? 300, options.deadlineAt);
+    if (timeoutCheck.expired) {
+      return buildDeadlineExpiredResult();
     }
 
     try {
       const subprocess = execa(this.config.binary, finalArgs, {
         cwd: options.cwd,
-        timeout: effectiveTimeoutMs,
+        timeout: timeoutCheck.timeoutMs,
         cleanup: true,
         env: {
           ...(process.env as Record<string, string>)
@@ -140,85 +125,28 @@ export class CustomAdapter implements AgentAdapter {
       const durationMs = Date.now() - startTime;
       const combined = (fullOutput + "\n" + fullStderr).trim();
 
-      const isRateLimit =
-        combined.includes("429") ||
-        combined.includes("rate limit") ||
-        combined.includes("quota exceeded");
-
-      if (isRateLimit) {
-        const parsed = parseUsageText(combined);
-        return {
-          exitCode: 429,
-          status: "RATE_LIMITED",
-          rateLimitType: combined.toLowerCase().includes("weekly") ? "weekly" : "5h",
-          rateLimitReset: parsed.window5hResetAt?.toISOString() ?? parsed.weeklyResetAt?.toISOString(),
-          digest: null,
-          output: combined,
-          error: "Rate limit reached in custom provider",
-          metrics: { durationMs }
-        };
-      }
-
-      const signal = parseExitSignal(combined);
-      const digest = parseDigest(combined);
-
-      if (signal.status === "BLOCKED") {
-        return {
-          exitCode: 0,
-          status: "BLOCKED",
-          digest,
-          output: combined,
-          blockedReason: signal.reason,
-          metrics: { durationMs }
-        };
-      }
-
-      if (exitCode === 0 && signal.status === "DONE") {
-        const phase = options.phase ?? "execute";
-        if (phase === "audit" || phase === "repair" || digest !== null) {
-          return {
-            exitCode: 0,
-            status: "DONE",
-            digest,
-            output: combined,
-            metrics: { durationMs }
-          };
-        }
-
-        logger.warn({ taskId: options.taskId }, "Custom provider finished with status=DONE but missing <WET_DIGEST>. Generating synthetic fallback digest.");
-        return {
-          exitCode: 0,
-          status: "DONE",
-          digest: {
-            files_changed: [],
-            summary: "Completed without structured digest",
-            tests_added: 0,
-            risks: []
-          },
-          output: combined,
-          metrics: { durationMs }
-        };
-      }
-
-      return {
-        exitCode: exitCode ?? 1,
-        status: "FAILED",
-        digest,
+      return finalizeAdapterExecution({
+        providerName: "Custom provider",
+        exitCode,
+        phase: options.phase,
         output: combined,
-        error: `Custom provider exited with code ${exitCode}`,
-        metrics: { durationMs }
-      };
+        stderr: fullStderr,
+        durationMs,
+        taskId: options.taskId
+      });
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
-      const combined = (fullOutput + "\n" + fullStderr + "\n" + (err?.message || "")).trim();
-      return {
-        exitCode: 1,
-        status: "FAILED",
-        digest: null,
+      const combined = (fullOutput + "\n" + fullStderr).trim();
+      return finalizeAdapterExecution({
+        providerName: "Custom provider",
+        exitCode: err?.exitCode ?? 1,
+        phase: options.phase,
         output: combined,
-        error: err?.message || String(err),
-        metrics: { durationMs }
-      };
+        stderr: fullStderr,
+        errMessage: err?.message || String(err),
+        durationMs,
+        taskId: options.taskId
+      });
     }
   }
 }

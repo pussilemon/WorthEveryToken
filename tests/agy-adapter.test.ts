@@ -242,4 +242,31 @@ gpt-oss-120b-medium       GPT-OSS 120B (Medium)
     // Override must always be respected
     expect(selectTopAgyModel(models, "claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
   });
+
+  it("should unwrap PTY-wrapped JSON (>120 cols line breaks) and avoid false 429 on DONE", async () => {
+    const padding = "x".repeat(140);
+    const wrappedJson = `{\n"response": "Processed ${padding} and fixed HTTP 429\nretry bug.\\n<WET_DIGEST>{\\"files_changed\\":[\\"src/api.ts\\"],\\"summary\\":\\"Fixed wrap\\",\\"tests_added\\":1,\\"risks\\":[]}</WET_DIGEST>\\n<WET_EXIT_SIGNAL status=\\"DONE\\"/>"\n}`;
+
+    const unwrapped = normalizeAgyOutput(wrappedJson);
+    expect(unwrapped).toContain("<WET_EXIT_SIGNAL status=\"DONE\"/>");
+    expect(parseDigest(unwrapped)?.files_changed).toEqual(["src/api.ts"]);
+  });
+
+  it("should classify case-insensitive rate-limit errors on non-zero exit in AgyAdapter", async () => {
+    const rateLimitBin = path.join(tmpDir, "mock-agy-ratelimit.sh");
+    fs.writeFileSync(
+      rateLimitBin,
+      `#!/bin/bash
+echo "Error: Rate Limit Exceeded in Weekly Quota · Resets Mon 08:00 AM"
+exit 1
+`,
+      { mode: 0o755 }
+    );
+
+    const adapter = new AgyAdapter({ binary: rateLimitBin, usePty: false });
+    const res = await adapter.runTask("Do task", tmpDir);
+    expect(res.status).toBe("RATE_LIMITED");
+    expect(res.exitCode).toBe(429);
+    expect(res.rateLimitType).toBe("weekly");
+  });
 });

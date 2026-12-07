@@ -126,6 +126,20 @@ export class GitManager {
         await this.execGit(["worktree", "prune"]);
         await this.execGit(["worktree", "add", "--force", this.auditHeadDir, this.auditBranch]);
       }
+    } else {
+      // Guard against stale branch in .wet/audit-head across UTC day rollovers
+      try {
+        const { stdout: headBranch } = await this.execGit(["rev-parse", "--abbrev-ref", "HEAD"], this.auditHeadDir);
+        if (headBranch.trim() !== this.auditBranch) {
+          logger.info(
+            { from: headBranch.trim(), to: this.auditBranch },
+            "Switching .wet/audit-head to current audit branch"
+          );
+          await this.execGit(["checkout", this.auditBranch], this.auditHeadDir);
+        }
+      } catch {
+        // Ignore check error if worktree is in transitional state
+      }
     }
 
     return this.auditBranch;
@@ -252,10 +266,16 @@ export class GitManager {
         if (onConflictRetry) {
           const retriedPassed = await onConflictRetry();
           if (retriedPassed) {
-            const { stdout: newSha } = await this.execGit(["rev-parse", "HEAD"], worktreePath);
-            await this.execGit(["cherry-pick", newSha.trim()], this.auditHeadDir);
-            logger.info({ taskId, newSha: newSha.trim() }, "Rebased commit integrated cleanly into .wet/audit-head");
-            return true;
+            try {
+              const { stdout: newSha } = await this.execGit(["rev-parse", "HEAD"], worktreePath);
+              await this.execGit(["cherry-pick", newSha.trim()], this.auditHeadDir);
+              logger.info({ taskId, newSha: newSha.trim() }, "Rebased commit integrated cleanly into .wet/audit-head");
+              return true;
+            } catch (retryPickErr) {
+              await this.execGit(["cherry-pick", "--abort"], this.auditHeadDir).catch(() => {});
+              logger.error({ taskId, err: retryPickErr }, "Cherry-pick failed after rebase");
+              return false;
+            }
           }
         }
 
@@ -263,6 +283,17 @@ export class GitManager {
       }
     } finally {
       release();
+    }
+  }
+
+  public async getAuditHeadSha(): Promise<string | null> {
+    try {
+      const targetDir = fs.existsSync(this.auditHeadDir) ? this.auditHeadDir : this.repoRoot;
+      const ref = fs.existsSync(this.auditHeadDir) ? "HEAD" : this.auditBranch;
+      const { stdout } = await this.execGit(["rev-parse", ref], targetDir);
+      return stdout.trim();
+    } catch {
+      return null;
     }
   }
 

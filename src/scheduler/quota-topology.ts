@@ -6,6 +6,7 @@ import {
   QuotaBucketSchema,
   QuotaTopologyTypeSchema
 } from "../config/schema.js";
+import { getZonedDateParts, zonedWallTimeToUtc } from "../utils/time.js";
 
 export { QuotaBucketSchema, QuotaTopologyTypeSchema };
 
@@ -19,18 +20,25 @@ export interface QuotaTopology {
 
 // Known model quality ranking (higher index = higher quality)
 const MODEL_QUALITY_ORDER: Record<string, number> = {
+  "gemini-4-hydrogen-xhigh": 105,
+  "claude-opus-4-6-thinking": 102,
+  "claude-opus-4-6": 100,
   opus: 100,
   "claude-3-7-opus": 100,
   "claude-3-opus": 95,
+  "gpt-5": 96,
+  o3: 95,
+  "o3-mini": 90,
+  o1: 90,
+  "gemini-2.5-pro": 90,
+  "claude-sonnet-4-6": 85,
+  "gemini-4-hydrogen-high": 82,
   sonnet: 80,
   "claude-3-5-sonnet": 80,
-  haiku: 60,
-  "o3-mini": 90,
-  o3: 95,
-  o1: 90,
   "gpt-4o": 80,
-  "gemini-2.5-pro": 90,
-  "gemini-2.5-flash": 70
+  "gemini-3.8-flash-high": 70,
+  "gemini-2.5-flash": 70,
+  haiku: 60
 };
 
 export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
@@ -149,7 +157,7 @@ export function calculateNextFallbackReset(
   now: Date,
   targetDay: "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun" = "mon",
   timeStr = "08:00",
-  _timezone = "local"
+  timezone = "local"
 ): Date {
   const [hStr, mStr] = timeStr.split(":");
   const hour = parseInt(hStr ?? "8", 10);
@@ -157,14 +165,28 @@ export function calculateNextFallbackReset(
   const daysMap: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
   const dayIndex = daysMap[targetDay] ?? 1;
 
-  const fallbackDate = new Date(now);
-  fallbackDate.setHours(hour, min, 0, 0);
-  let addDays = (dayIndex - fallbackDate.getDay() + 7) % 7;
-  if (addDays === 0 && fallbackDate.getTime() <= now.getTime()) {
+  const nowParts = getZonedDateParts(now, timezone);
+  let addDays = (dayIndex - nowParts.dayOfWeek + 7) % 7;
+  let candidate = zonedWallTimeToUtc(
+    nowParts.year,
+    nowParts.month,
+    nowParts.day + addDays,
+    hour,
+    min,
+    timezone
+  );
+  if (addDays === 0 && candidate.getTime() <= now.getTime()) {
     addDays = 7;
+    candidate = zonedWallTimeToUtc(
+      nowParts.year,
+      nowParts.month,
+      nowParts.day + addDays,
+      hour,
+      min,
+      timezone
+    );
   }
-  fallbackDate.setDate(fallbackDate.getDate() + addDays);
-  return fallbackDate;
+  return candidate;
 }
 
 export function synthesizeFallbackBuckets(

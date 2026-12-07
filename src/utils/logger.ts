@@ -9,8 +9,14 @@ export interface LoggerOptions {
 }
 
 export function initLogger(options: LoggerOptions = {}) {
-  const logDir = options.logDir ?? path.join(os.homedir(), ".wet", "logs");
+  const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+  if (isTestEnv && !options.logDir && process.env.WET_TEST_LOGS !== "1") {
+    return pino({ enabled: false });
+  }
+
+  const logDir = options.logDir ?? process.env.WET_LOG_DIR ?? path.join(os.homedir(), ".wet", "logs");
   const verbose = options.verbose ?? false;
+  const level = verbose ? "debug" : (process.env.WET_LOG_LEVEL ?? "info");
 
   try {
     fs.mkdirSync(logDir, { recursive: true });
@@ -21,7 +27,7 @@ export function initLogger(options: LoggerOptions = {}) {
   const logFilePath = path.join(logDir, "wet.log");
 
   return pino({
-    level: verbose ? "debug" : "info",
+    level,
     transport: {
       targets: [
         {
@@ -31,7 +37,7 @@ export function initLogger(options: LoggerOptions = {}) {
             translateTime: "HH:MM:ss Z",
             ignore: "pid,hostname"
           },
-          level: verbose ? "debug" : "info"
+          level
         },
         {
           target: "pino/file",

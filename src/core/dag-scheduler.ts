@@ -151,7 +151,20 @@ export class DagScheduler {
     executeTask: (task: Task) => Promise<TaskExecutionOutcome>
   ): Promise<void> {
     const sorted = this.topologicalSort(tasks);
+    const allTaskIds = new Set<string>(sorted.map((t) => t.id));
     const running = new Set<string>();
+
+    // Mark tasks referencing nonexistent dependencies as skipped instead of ignoring missing deps
+    for (const t of sorted) {
+      if (t.status === "pending") {
+        const missingDep = t.depends_on.find((depId) => !allTaskIds.has(depId));
+        if (missingDep) {
+          t.status = "skipped";
+          t.failure_reason = `Missing dependency ${missingDep}`;
+          logger.warn({ taskId: t.id, missingDep }, "Skipping task with unknown dependency ID");
+        }
+      }
+    }
 
     // Pre-populate completed and failed sets for resume support
     const completed = new Set<string>(
@@ -161,7 +174,7 @@ export class DagScheduler {
       sorted.filter((t) => t.status === "failed" || t.status === "skipped").map((t) => t.id)
     );
 
-    // Initial cascade for pre-failed tasks
+    // Initial cascade for pre-failed or missing-dep tasks
     for (const failedId of failed) {
       this.cascadeDependencyFailure(failedId, sorted);
     }
@@ -190,11 +203,28 @@ export class DagScheduler {
     return new Promise((resolve, reject) => {
       let activeCount = 0;
       let stopScheduling = false;
+      let settled = false;
+
+      const finishResolve = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+
+      const finishReject = (err: unknown) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
 
       const scheduleNext = () => {
+        if (settled) return;
+
         if (stopScheduling) {
           if (activeCount === 0) {
-            resolve();
+            finishResolve();
           }
           return;
         }
@@ -239,14 +269,14 @@ export class DagScheduler {
                 activeCount--;
                 scheduleNext();
               }
-            }).catch(reject);
+            }).catch(finishReject);
           }
         }
 
         // Check if finished
         const pendingCount = sorted.filter((t) => t.status === "pending" || t.status === "in_progress").length;
         if (pendingCount === 0 && activeCount === 0) {
-          resolve();
+          finishResolve();
         } else if (!launchedAny && activeCount === 0 && pendingCount > 0) {
           if (!stopScheduling) {
             logger.warn("Scheduler reached state with no runnable tasks but pending tasks remain");
@@ -255,7 +285,7 @@ export class DagScheduler {
               t.failure_reason = "Unmet dependency or lock starvation";
             }
           }
-          resolve();
+          finishResolve();
         }
       };
 
