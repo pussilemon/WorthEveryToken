@@ -59,7 +59,9 @@ that you have not merged yet is built upon rather than redone.
 ## Install
 
 Requirements: Node.js 20 or newer, Git 2.28 or newer, and one of the supported agent CLIs logged in
-with a subscription.
+with a subscription. A C/C++ toolchain (`build-essential` on Debian/Ubuntu) is needed only for
+`agy.use_pty`, which agy builds older than 1.5.25 require: without one the optional native module
+`node-pty` is skipped at install and everything else works.
 
 ```bash
 git clone https://github.com/pussilemon/WorthEveryToken.git
@@ -270,7 +272,8 @@ pnpm test             # unit, integration and end-to-end tests
 pnpm run build        # compile to dist/
 ```
 
-The tests never call a real provider and never touch `~/.wet` or the machine's services: every
+The tests drive the interactive menu through `node-pty`, so they need the C/C++ toolchain. They never
+call a real provider and never touch `~/.wet` or the machine's services: every
 test file gets a throwaway home, and the end-to-end tests drive the real command line against a
 scripted provider (`tests/fixtures/fake-provider.mjs`) with a quota that runs out.
 

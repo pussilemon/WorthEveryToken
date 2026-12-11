@@ -1,4 +1,4 @@
-import pty from "node-pty";
+import type { IPty } from "node-pty";
 import { execa, execaSync } from "execa";
 import {
   type AgentAdapter,
@@ -15,6 +15,7 @@ import {
 import { buildSnapshot, parseAgyUsageJson } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
+import { loadNodePty } from "../utils/pty.js";
 
 export interface AgyAdapterConfig {
   binary?: string;
@@ -421,17 +422,20 @@ export class AgyAdapter implements AgentAdapter {
     }
   }
 
-  private executeWithPty(
+  private async executeWithPty(
     args: string[],
     env: Record<string, string>,
     options: AgentExecutionOptions,
     wallClockSec: number,
     finish: (raw: string, stderr: string, exitCode: number | null | undefined, errMessage?: string) => ExecutionResult
   ): Promise<ExecutionResult> {
+    const pty = await loadNodePty().catch((err: Error) => err);
+    if (pty instanceof Error) return finish("", "", 1, pty.message);
+
     return new Promise<ExecutionResult>((resolve) => {
       let raw = "";
       let timedOut = false;
-      let ptyProcess: pty.IPty | null = null;
+      let ptyProcess: IPty | null = null;
 
       const wallClockTimer = setTimeout(() => {
         timedOut = true;

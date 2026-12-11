@@ -26,6 +26,7 @@ import {
   updateActiveProject
 } from "./config/global-store.js";
 import { getAdapter } from "./adapters/registry.js";
+import { loadNodePty } from "./utils/pty.js";
 import { CalibrationEngine } from "./scheduler/calibration-engine.js";
 import { assessSchedule, toLastKnownUsage } from "./scheduler/planning.js";
 import {
@@ -628,9 +629,16 @@ if (process.argv.length <= 2) {
       } else {
         ok(`Armed project: ${project.repoName} — ${formatStatusLabel(project.status)}`);
         try {
-          const gates = loadConfig(project.repoPath).quality_gates.commands;
+          const projectConfig = loadConfig(project.repoPath);
+          const gates = projectConfig.quality_gates.commands;
           if (gates.length > 0) ok(`Quality gates: ${gates.map((g) => g.cmd).join(" · ")}`);
           else warn("No quality gate detected for the armed project: changes would not be verified automatically");
+          if (globalConfig.provider === "agy" && projectConfig.agy.use_pty) {
+            await loadNodePty().then(
+              () => ok("node-pty loads (needed by agy.use_pty)"),
+              (err: Error) => fail(err.message)
+            );
+          }
         } catch (err: any) {
           fail(err.message);
         }

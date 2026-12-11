@@ -194,9 +194,6 @@ importers:
       execa:
         specifier: ^10.2.1
         version: 10.2.1
-      node-pty:
-        specifier: ^1.1.0
-        version: 1.1.0
       p-limit:
         specifier: ^7.3.3
         version: 7.3.3
@@ -237,6 +234,10 @@ importers:
       vitest:
         specifier: ^5.1.1
         version: 5.1.1(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+    optionalDependencies:
+      node-pty:
+        specifier: ^1.1.0
+        version: 1.1.0
 
 packages:
 
@@ -2149,11 +2150,13 @@ snapshots:
 
   natural-compare@1.4.0: {}
 
-  node-addon-api@7.1.1: {}
+  node-addon-api@7.1.1:
+    optional: true
 
   node-pty@1.1.0:
     dependencies:
       node-addon-api: 7.1.1
+    optional: true
 
   npm-run-path@6.0.0:
     dependencies:
