@@ -198,6 +198,43 @@ describe("Orchestrator", () => {
     expect(await git(repo, "show", "ai-weekend-audit-test:src/math.js")).toBe(GOOD_MATH.trim());
   });
 
+  it("rejects a change to a protected path and tells the agents which paths they are", async () => {
+    fs.writeFileSync(path.join(repo, "wet.config.yaml"), "project:\n  protected_paths: [src/math.js, docs/]\n");
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/math.js"]), makeTask("T-002", ["src/util.js"])]));
+    const adapter = makeAdapter({ runTask: editTargets });
+
+    const res = await orchestrator(adapter).runWave({ maxAuditPasses: 1 });
+    expect(res).toMatchObject({ tasksCompleted: 1, tasksFailed: 1 });
+    expect(adapter.calls.task[0]!.prompt).toContain("`src/math.js`, `docs`");
+    const [t1, t2] = backlogNow().tasks;
+    expect(t1).toMatchObject({ status: "failed", commit_sha: null });
+    expect(t1!.failure_reason).toBe("Changed protected path(s), which only a human may edit: src/math.js");
+    expect(t2!.status).toBe("completed");
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
+  });
+
+  it("rejects a protected path touched by a repair session as well", async () => {
+    fs.writeFileSync(path.join(repo, "wet.config.yaml"), "project:\n  protected_paths: [src/util.js]\n");
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/math.js"])]));
+    const adapter = makeAdapter({
+      runTask: async (_p, workdir) => {
+        fs.writeFileSync(path.join(workdir, "src", "math.js"), BROKEN_MATH);
+        return done(["src/math.js"]);
+      },
+      runRepair: async (_p, workdir) => {
+        fs.writeFileSync(path.join(workdir, "src", "math.js"), GOOD_MATH);
+        fs.appendFileSync(path.join(workdir, "src", "util.js"), "// tidied while repairing\n");
+        return { exitCode: 0, status: "DONE", digest: null, output: DONE, metrics: { durationMs: 5 } };
+      }
+    });
+
+    const res = await orchestrator(adapter).runWave({ maxAuditPasses: 1 });
+    expect(res).toMatchObject({ tasksCompleted: 0, tasksFailed: 1 });
+    expect(backlogNow().tasks[0]).toMatchObject({ status: "failed", commit_sha: null });
+    expect(backlogNow().tasks[0]!.failure_reason).toContain("src/util.js");
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual([]);
+  });
+
   it("gives up on a change it cannot repair and keeps it off the audit branch", async () => {
     saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/math.js"]), makeTask("T-002", ["src/util.js"], ["T-001"]), makeTask("T-003", ["src/app.js"])]));
     const adapter = makeAdapter({

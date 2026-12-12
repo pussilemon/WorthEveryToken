@@ -14,6 +14,8 @@ export interface GitManagerOptions {
 }
 
 const DEPENDENCY_DIRS = ["node_modules", ".venv", "venv"];
+// How deep below the repository root a subproject (backend/, packages/api/...) may keep its own
+const DEPENDENCY_SEARCH_DEPTH = 3;
 
 /**
  * Unattended Git: no hook of the repository may run (they can prompt, install things or take
@@ -345,32 +347,61 @@ export class GitManager {
     return taskWorktreePath;
   }
 
-  private linkDependencyDirectories(worktreePath: string): void {
-    for (const dep of DEPENDENCY_DIRS) {
-      const srcPath = path.join(this.repoRoot, dep);
-      const destPath = path.join(worktreePath, dep);
-
-      if (fs.existsSync(srcPath) && !fs.existsSync(destPath)) {
-        try {
-          fs.symlinkSync(srcPath, destPath, "junction");
-          logger.debug({ dep, worktreePath }, "Symlinked dependency directory into worktree");
-        } catch (err) {
-          logger.warn({ dep, err }, "Failed to symlink dependency directory");
+  /**
+   * Dependency directories of the checkout that a worktree can share, repo-relative: the root's
+   * and those of subprojects such as backend/node_modules. Only directories that also exist in the
+   * worktree are searched, so ignored trees (build output, media, data) are never walked.
+   */
+  private dependencyDirectories(worktreePath: string): string[] {
+    const found: string[] = [];
+    const walk = (rel: string, depth: number): void => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(path.join(this.repoRoot, rel), { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const child = path.join(rel, entry.name);
+        if (DEPENDENCY_DIRS.includes(entry.name)) found.push(child);
+        else if (depth < DEPENDENCY_SEARCH_DEPTH && !entry.name.startsWith(".") && fs.existsSync(path.join(worktreePath, child))) {
+          walk(child, depth + 1);
         }
+      }
+    };
+    walk("", 0);
+    return found;
+  }
+
+  /** The dependency directories of the checkout that are linked into this worktree. */
+  private linkedDependencyDirectories(worktreePath: string): string[] {
+    return this.dependencyDirectories(worktreePath).filter((dep) => {
+      try {
+        return fs.lstatSync(path.join(worktreePath, dep)).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private linkDependencyDirectories(worktreePath: string): void {
+    for (const dep of this.dependencyDirectories(worktreePath)) {
+      const destPath = path.join(worktreePath, dep);
+      if (fs.existsSync(destPath)) continue;
+      try {
+        fs.symlinkSync(path.join(this.repoRoot, dep), destPath, "junction");
+        logger.debug({ dep, worktreePath }, "Symlinked dependency directory into worktree");
+      } catch (err) {
+        logger.warn({ dep, err }, "Failed to symlink dependency directory");
       }
     }
   }
 
   private unlinkDependencyDirectories(worktreePath: string): void {
-    for (const dep of DEPENDENCY_DIRS) {
-      const destPath = path.join(worktreePath, dep);
+    for (const dep of this.linkedDependencyDirectories(worktreePath)) {
       try {
-        if (fs.existsSync(destPath)) {
-          const stat = fs.lstatSync(destPath);
-          if (stat.isSymbolicLink()) {
-            fs.unlinkSync(destPath);
-          }
-        }
+        fs.unlinkSync(path.join(worktreePath, dep));
       } catch {
         // Ignore unlink errors
       }
@@ -382,15 +413,10 @@ export class GitManager {
    * listed explicitly: a `node_modules/` ignore rule matches directories only, not a symlink.
    */
   private excludePathspecs(worktreePath: string): string[] {
-    const specs = [":(exclude).wet"];
-    for (const dep of DEPENDENCY_DIRS) {
-      try {
-        if (fs.lstatSync(path.join(worktreePath, dep)).isSymbolicLink()) specs.push(`:(exclude)${dep}`);
-      } catch {
-        // Not present
-      }
-    }
-    return specs;
+    return [
+      ":(exclude).wet",
+      ...this.linkedDependencyDirectories(worktreePath).map((dep) => `:(exclude)${dep.split(path.sep).join("/")}`)
+    ];
   }
 
   /** Files the agent changed in a worktree (tracked and new), repo-relative. */
@@ -406,8 +432,11 @@ export class GitManager {
       const entry = entries[i]!;
       if (entry.length < 4) continue;
       files.push(entry.slice(3));
-      // Renames and copies are followed by the original path as a separate entry
-      if (/[RC]/.test(entry.slice(0, 2))) i++;
+      // Renames and copies are followed by the original path as a separate entry; a rename changes it too
+      if (/[RC]/.test(entry.slice(0, 2))) {
+        i++;
+        if (entry.slice(0, 2).includes("R") && entries[i]) files.push(entries[i]!);
+      }
     }
     return files;
   }

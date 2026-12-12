@@ -159,6 +159,46 @@ describe("GitManager Integration", () => {
     expect(fs.existsSync(path.join(originalNodeModules, "dummy.txt"))).toBe(true);
   });
 
+  it("shares the dependencies of a subproject with the worktree and never commits the link", async () => {
+    // A tracked subproject whose dependencies are installed in the checkout only (as with backend/node_modules)
+    fs.mkdirSync(path.join(tmpDir, "backend", "node_modules", "dep"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "backend", "package.json"), "{}\n");
+    fs.writeFileSync(path.join(tmpDir, "backend", "node_modules", "dep", "index.js"), "module.exports = 1;\n");
+    fs.writeFileSync(path.join(tmpDir, ".gitignore"), "backend/node_modules/\n");
+    await execa("git", ["add", ".gitignore", "backend/package.json"], { cwd: tmpDir });
+    await execa("git", ["commit", "-m", "add backend"], { cwd: tmpDir });
+    // Ignored trees that the worktree does not have are not searched
+    fs.mkdirSync(path.join(tmpDir, "storage", "node_modules"), { recursive: true });
+
+    const gitManager = new GitManager({ repoRoot: tmpDir, baseBranch: "main" });
+    await gitManager.initAuditBranch();
+    const worktreePath = await gitManager.createWorktree("T-010");
+
+    const linked = path.join(worktreePath, "backend", "node_modules");
+    expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(linked, "dep", "index.js"))).toBe(true);
+    expect(fs.existsSync(path.join(worktreePath, "storage"))).toBe(false);
+
+    fs.appendFileSync(path.join(worktreePath, "backend", "package.json"), "\n");
+    expect(await gitManager.listChangedFiles(worktreePath)).toEqual(["backend/package.json"]);
+    const task = { id: "T-010", title: "Touch backend", category: "bug", severity: "low", description: "d" } as unknown as Task;
+    const sha = await gitManager.commitTaskInWorktree("T-010", task, worktreePath);
+    const { stdout: files } = await execa("git", ["show", "--name-only", "--format=", sha], { cwd: tmpDir });
+    expect(files.trim()).toBe("backend/package.json");
+
+    await gitManager.removeWorktree("T-010");
+    expect(fs.existsSync(path.join(tmpDir, "backend", "node_modules", "dep", "index.js"))).toBe(true);
+  });
+
+  it("lists both paths of a renamed file as changed", async () => {
+    const gitManager = new GitManager({ repoRoot: tmpDir, baseBranch: "main" });
+    await gitManager.initAuditBranch();
+    const worktreePath = await gitManager.createWorktree("T-011");
+    await execa("git", ["mv", "README.md", "GUIDE.md"], { cwd: worktreePath });
+    expect((await gitManager.listChangedFiles(worktreePath)).sort()).toEqual(["GUIDE.md", "README.md"]);
+    await gitManager.removeWorktree("T-011");
+  });
+
   it("should throw error when committing a task with no file changes produced", async () => {
     const gitManager = new GitManager({
       repoRoot: tmpDir,

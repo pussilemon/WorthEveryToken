@@ -35,6 +35,7 @@ import {
 import { logger } from "../utils/logger.js";
 import { loadGlobalConfig } from "../config/global-store.js";
 import { ensureWetIgnored } from "../utils/git-root.js";
+import { describeProtectedChange, describeProtectedPaths, touchedProtectedPaths } from "./protected-paths.js";
 
 export type WaveOutcome =
   | "COMPLETED"
@@ -239,6 +240,7 @@ export class Orchestrator {
             : "",
         KNOWN_ITEMS: describeKnownItems(backlog),
         QUALITY_GATES: this.qualityGatesRunner.getActiveGates().map((g) => g.name).join(", ") || "none (no automated checks)",
+        PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths),
         CATEGORIES: TASK_CATEGORIES.join(" | ")
       });
 
@@ -540,7 +542,8 @@ export class Orchestrator {
           TARGET_FILES: task.target_files.join(", "),
           TASK_DESCRIPTION: task.description,
           ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n"),
-          QUALITY_GATES: this.qualityGatesRunner.describeGates()
+          QUALITY_GATES: this.qualityGatesRunner.describeGates(),
+          PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths)
         });
 
         const runLimits = {
@@ -602,6 +605,9 @@ export class Orchestrator {
           return "skipped";
         }
 
+        const protectedChange = touchedProtectedPaths(changedByAgent, this.config.project.protected_paths);
+        if (protectedChange.length > 0) return await fail(describeProtectedChange(protectedChange));
+
         task.digest = result.digest ?? {
           files_changed: [],
           summary: "Completed without structured digest",
@@ -634,6 +640,9 @@ export class Orchestrator {
 
         // The digest is what the agent claims; the worktree is what it really did
         const changedFiles = await this.gitManager.listChangedFiles(worktreePath);
+        // The repair sessions could have touched them too: checked again on what is about to be committed
+        const protectedRepair = touchedProtectedPaths(changedFiles, this.config.project.protected_paths);
+        if (protectedRepair.length > 0) return await fail(describeProtectedChange(protectedRepair));
         if (task.digest) task.digest.files_changed = changedFiles;
 
         const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);

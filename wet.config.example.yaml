@@ -14,6 +14,11 @@ project:
   worktree_dir: ".wet/worktrees"
   # Tasks that touch different files can run in parallel. Default: execution.max_parallel_workers (1).
   # max_parallel_workers: 2
+  # Files and folders only a human may change (a folder covers everything below it). The agents
+  # are told, and a task whose changes touch one is rejected and reported, never committed.
+  protected_paths: []
+  #   - "backend/config/content-policy.js"
+  #   - "frontend/legal.html"
 
 quality_gates:
   # true: detect the checks from the toolchain (package.json scripts, pyproject.toml, go.mod,

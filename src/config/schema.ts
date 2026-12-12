@@ -306,7 +306,9 @@ export const ProjectConfigSchema = z.object({
   audit_branch_prefix: z.string().default("ai-weekend-audit"),
   worktree_dir: z.string().default(".wet/worktrees"),
   // Optional per-project override of execution.max_parallel_workers
-  max_parallel_workers: z.number().int().min(1).optional()
+  max_parallel_workers: z.number().int().min(1).optional(),
+  // Files and folders only a human may change: a task that touches one is rejected, never committed
+  protected_paths: z.array(z.string().trim().min(1)).default([])
 });
 
 // Per-project overrides. Every field is optional: when omitted the machine-wide value from

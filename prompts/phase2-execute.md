@@ -21,6 +21,7 @@ After you finish, the orchestrator runs these quality gates and rejects the chan
 4. Add or update focused tests proving the change works (a regression test for bugs).
 5. Run local checks if helpful, but do NOT run `git commit`, `git push`, or branch commands (the orchestrator handles Git).
 6. First verify the finding against the real code. If it is a false positive, already fixed, or impossible, change nothing and report BLOCKED.
+7. Never modify, move or delete the protected paths, which only a human may edit: {{PROTECTED_PATHS}}. A change to one of them is rejected. If the task cannot be done without touching one, change nothing and report BLOCKED.
 
 ## Completion Protocol
 When finished and verified, end your answer with:

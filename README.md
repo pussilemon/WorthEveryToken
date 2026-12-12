@@ -53,6 +53,8 @@ that you have not merged yet is built upon rather than redone.
   when the quota is about to expire.
 - **Run twice.** One provider and one armed repository per machine, one `wet` process at a time.
 - **Apply what cannot be verified.** Suggestions are written to the report and never applied.
+- **Edit what you protected.** Files and folders listed in `project.protected_paths` are named to
+  the agents, and a task whose changes touch one is rejected and reported, whatever the agent did.
 
 ---
 

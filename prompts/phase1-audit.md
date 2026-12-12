@@ -22,6 +22,8 @@ A finding is a task ONLY if all of these hold:
 - It is atomic: 1 to 6 files, solvable in under 15 minutes by an engineer with a clean context.
 - Its success can be checked automatically by the project's quality gates: {{QUALITY_GATES}}
 - It does not change public APIs, behaviour users rely on, visual design or product decisions.
+- It changes none of the protected paths, which only a human may edit: {{PROTECTED_PATHS}}.
+  A finding about one of them is a suggestion.
 
 At most {{MAX_TASKS}} tasks, ordered by severity (`critical` > `high` > `medium` > `low`).
 Declare `depends_on` when a task needs the changes of another task from this same answer.
