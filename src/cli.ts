@@ -36,6 +36,7 @@ import {
 } from "./scheduler/service-installer.js";
 import {
   formatWaveTimelineTable,
+  formatWorkHoursPreview,
   formatUsageReport,
   formatTopologyLabel,
   formatStatusLabel,
@@ -130,7 +131,7 @@ if (process.argv.length <= 2) {
   program
     .command("watch")
     .description("Execute one background watcher tick (designed for systemd timer or cron)")
-    .option("--ignore-activity", "Skip the user-activity and quiet-hours guards for this tick")
+    .option("--ignore-activity", "Skip the user-activity and working-hours guards for this tick")
     .option("-v, --verbose", "Show debug messages")
     .action(async (opts) => {
       narrate(opts.verbose);
@@ -251,6 +252,9 @@ if (process.argv.length <= 2) {
                 topology: topology.type,
                 ratePerWindowPct: assessment.rate,
                 rateSource: assessment.rateSource,
+                pctPerWorkHour: plan.pctPerWorkHour ?? null,
+                measuredPctPerWorkHour: assessment.pctPerHour,
+                workHours: globalConfig.schedule.work_hours,
                 plan: {
                   action: plan.action,
                   summary: plan.summary,
@@ -259,7 +263,14 @@ if (process.argv.length <= 2) {
                   plannedStartAt: plan.plannedStartAt.toISOString(),
                   hardStopAt: plan.hardStopAt.toISOString(),
                   nextWakeAt: plan.nextWakeAt ? plan.nextWakeAt.toISOString() : null,
-                  selectedModel: plan.selectedModel ?? null
+                  selectedModel: plan.selectedModel ?? null,
+                  expectedUnusedPct: plan.expectedUnusedPct ?? 0,
+                  waves: plan.timeline.map((wave) => ({
+                    start: wave.plannedStartAt.toISOString(),
+                    end: wave.endAt ? wave.endAt.toISOString() : null,
+                    workHours: wave.workHours ?? null,
+                    burnPct: wave.estimatedBurnPct
+                  }))
                 }
               },
               null,
@@ -277,7 +288,12 @@ if (process.argv.length <= 2) {
         }
         console.log(`\n• Detected topology: ${formatTopologyLabel(topology.type)}`);
         console.log(
-          `• One rolling window burns ~${assessment.rate}% of the cycle (${assessment.rateSource === "observed" ? `measured, ${assessment.rateSamples} sample(s)` : "preset, will be measured"})`
+          `• One rolling window holds ~${assessment.rate}% of the cycle (${assessment.rateSource === "observed" ? `measured, ${assessment.rateSamples} sample(s)` : "preset, will be measured"})`
+        );
+        console.log(
+          assessment.pctPerHour !== null
+            ? `• The agent burns ~${assessment.pctPerHour}% of the cycle per hour of work (measured)`
+            : "• Speed of the agent: not measured yet (assumed to fill each window)"
         );
         console.log(`• Model: ${plan.selectedModel ?? topModel.model}${topModel.effort ? ` (effort: ${topModel.effort})` : ""}`);
         if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
@@ -285,6 +301,8 @@ if (process.argv.length <= 2) {
           console.log("   No tokens will be burned until the reset timestamp is authoritatively known.");
           console.log("   Run 'wet' → Settings → Configure manual weekly reset fallback to confirm your reset day.\n");
         } else {
+          console.log(`\nWorking hours (${globalConfig.schedule.timezone === "local" ? "local time" : globalConfig.schedule.timezone}):`);
+          console.log(formatWorkHoursPreview(globalConfig.schedule.work_hours));
           console.log("\n" + formatWaveTimelineTable(plan) + "\n");
         }
       } catch (err: any) {

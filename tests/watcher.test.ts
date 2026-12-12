@@ -151,13 +151,14 @@ describe("watcher tick", () => {
   it("waits for the planned start, for the rolling window, and stands by when nothing is left to burn", async () => {
     armProject(repo);
 
-    // 60 points to burn at 10 per window: six waves, 30h15m before a reset that is 100 hours away
+    // 60 points to burn plus one window of margin, at 10 per window (2 an hour): 35 hours of work
+    // and the 15-minute buffer before the hard stop, 20 minutes before a reset 100 hours away
     patchFake({ weeklyUsedPct: 39, weeklyResetAtMs: Date.now() + 100 * HOUR });
     const waiting = await tick();
     expect(waiting).toMatchObject({ executed: false, action: "WAIT_UNTIL_START" });
     expect(project().status).toBe("armed");
-    expect(minutesFromNow(project().nextWakeAt) / 60).toBeGreaterThan(69.5);
-    expect(minutesFromNow(project().nextWakeAt) / 60).toBeLessThan(70);
+    expect(minutesFromNow(project().nextWakeAt) / 60).toBeGreaterThan(64.25);
+    expect(minutesFromNow(project().nextWakeAt) / 60).toBeLessThan(64.5);
     expect(minutesFromNow(project().lockedCycleResetAt) / 60).toBeCloseTo(100, 0);
     expect(project().cyclePeakUsedPct).toBe(39);
     expect(loadMachineState().lastKnownUsage?.buckets).toHaveLength(2);
@@ -195,7 +196,7 @@ describe("watcher tick", () => {
   it("waits for the night on a working day, unless told to ignore it", async () => {
     writeGlobalConfig(
       wetHome,
-      fakeProviderConfig({ schedule: { quiet_hours: { enabled: true, start: "22:00", end: "08:00", allow_daytime_if_expiring_within_hours: 6 } } })
+      fakeProviderConfig({ schedule: { work_hours: { weekdays: ["22:00-08:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: 6 } } })
     );
     armProject(repo);
     // Next Wednesday at 10:00, twenty hours before the reset and far behind schedule
@@ -205,12 +206,12 @@ describe("watcher tick", () => {
     patchFake({ weeklyUsedPct: 40, weeklyResetAtMs: wednesday.getTime() + 20 * HOUR, subUsedPct: 0, subResetAtMs: wednesday.getTime() + 5 * HOUR });
 
     const waiting = await runWatchTick({ now: wednesday });
-    expect(waiting).toMatchObject({ executed: false, action: "WAIT_QUIET_HOURS" });
-    expect(waiting.reason).toContain("Outside quiet hours: the next wave is planned for");
+    expect(waiting).toMatchObject({ executed: false, action: "WAIT_WORKING_HOURS" });
+    expect(waiting.reason).toContain("Outside the working hours: the next wave is planned for");
     const tonight = new Date(wednesday);
     tonight.setHours(22, 0, 0, 0);
     expect(project()).toMatchObject({ status: "armed", nextWakeAt: tonight.toISOString() });
-    expect(project().lastOutcome).toContain("WAIT_QUIET_HOURS");
+    expect(project().lastOutcome).toContain("WAIT_WORKING_HOURS");
     expect(fake().runs).toEqual([]);
 
     // `wet watch --ignore-activity` works right away
@@ -310,11 +311,14 @@ describe("watcher tick", () => {
       expect(state).toMatchObject({ status: "armed", auditPassCount: 0, auditBranch: null, cyclePeakUsedPct: 5, breakerTrips: 0 });
       expect(minutesFromNow(state.lockedCycleResetAt) / 60).toBeCloseTo(168, 0);
       // The second window was measured too (4 points for 30% of a window) and refined the estimate:
-      // 94 points at about 15 per window are seven waves, started 35h15m before the reset
+      // 94 points plus one window of margin, at about 15 per window (3 an hour), are about 36h30m
+      // of work, started before the hard stop with the 15-minute buffer
       const refined = JSON.parse(fs.readFileSync(path.join(wetHome, "calibration.json"), "utf-8")).rates.custom;
       expect(refined.samples).toBe(2);
       expect(refined.weeklyPctPer5hWave).toBeCloseTo(16 * 0.6 + (4 / 30) * 100 * 0.4, 1);
-      expect(minutesFromNow(state.nextWakeAt) / 60).toBeCloseTo(168 - 35.25, 0);
+      const perWindow = refined.weeklyPctPer5hWave as number;
+      const leadHours = (94 + perWindow) / (perWindow / 5) + 0.25;
+      expect(minutesFromNow(state.nextWakeAt) / 60).toBeCloseTo(168 - 20 / 60 - leadHours, 0);
       expect(fs.existsSync(path.join(repo, ".wet", "tasks.json"))).toBe(false);
       expect(fs.readdirSync(path.join(repo, ".wet")).some((f) => /^tasks-completed-.*\.json$/.test(f))).toBe(true);
       expect(fs.existsSync(path.join(repo, ".wet", `REPORT-${branch}.md`))).toBe(true);
@@ -355,7 +359,7 @@ describe("watcher tick", () => {
             fallback_schedule_confirmed: true,
             fallback_weekly_reset_day: day,
             fallback_weekly_reset_time: time,
-            quiet_hours: { enabled: false, start: "22:00", end: "08:00", allow_daytime_if_expiring_within_hours: 6 }
+            work_hours: { weekdays: ["00:00-24:00"], weekend: ["00:00-24:00"] }
           }
         })
       );

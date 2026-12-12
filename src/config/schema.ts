@@ -62,7 +62,59 @@ export const UsageSnapshotSchema = z.object({
 });
 export type UsageSnapshot = z.infer<typeof UsageSnapshotSchema>;
 
-export const GlobalScheduleConfigSchema = z.object({
+/** "22:00-08:00": local wall-clock hours. "24:00" closes a range at midnight. */
+const TIME_RANGE_RE = /^([01]\d|2[0-3]):[0-5]\d-(([01]\d|2[0-3]):[0-5]\d|24:00)$/;
+export const TimeRangeSchema = z
+  .string()
+  .trim()
+  .regex(TIME_RANGE_RE, 'a time range such as "22:00-08:00" (24-hour clock)')
+  .refine((range) => range.split("-")[0] !== range.split("-")[1], "a range must not start and end at the same time");
+
+const DayRangesSchema = z.array(TimeRangeSchema);
+
+/**
+ * When wet may work. Every other hour is left to the user. A range that wraps past midnight
+ * ("22:00-08:00") means the evening and the early morning of that same day; an empty list means no
+ * work on that day. `mon` ... `sun` override `weekdays` / `weekend` for a single day.
+ */
+export const WorkHoursSchema = z.object({
+  weekdays: DayRangesSchema.default(["22:00-08:00"]),
+  weekend: DayRangesSchema.default(["00:00-24:00"]),
+  mon: DayRangesSchema.optional(),
+  tue: DayRangesSchema.optional(),
+  wed: DayRangesSchema.optional(),
+  thu: DayRangesSchema.optional(),
+  fri: DayRangesSchema.optional(),
+  sat: DayRangesSchema.optional(),
+  sun: DayRangesSchema.optional(),
+  // In the last hours before the quota resets wet may also work outside these ranges, so that the
+  // quota is not lost (0 = never)
+  anytime_before_reset_hours: z.number().min(0).max(48).default(6)
+});
+export type WorkHours = z.infer<typeof WorkHoursSchema>;
+
+/**
+ * Releases before 3.1 had `quiet_hours` (one nightly range on weekdays, weekends always free for
+ * work). They become the equivalent `work_hours`.
+ */
+function legacyQuietHoursToWorkHours(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const { quiet_hours: quiet, ...rest } = raw as Record<string, any>;
+  if (quiet === undefined || rest.work_hours !== undefined || !quiet || typeof quiet !== "object") return rest;
+  const anytime = typeof quiet.allow_daytime_if_expiring_within_hours === "number" ? quiet.allow_daytime_if_expiring_within_hours : 6;
+  if (quiet.enabled === false) {
+    return { ...rest, work_hours: { weekdays: ["00:00-24:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: anytime } };
+  }
+  const start = typeof quiet.start === "string" ? quiet.start : "22:00";
+  const end = typeof quiet.end === "string" ? quiet.end : "08:00";
+  const pad = (t: string) => t.replace(/^(\d):/, "0$1:");
+  return {
+    ...rest,
+    work_hours: { weekdays: [`${pad(start)}-${pad(end)}`], weekend: ["00:00-24:00"], anytime_before_reset_hours: anytime }
+  };
+}
+
+const ScheduleFieldsSchema = z.object({
   auto_detect_reset: z.boolean().default(true),
   fallback_schedule_confirmed: z.boolean().default(false),
   fallback_weekly_reset_day: z.enum(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]).default("mon"),
@@ -76,21 +128,14 @@ export const GlobalScheduleConfigSchema = z.object({
   // Stop starting new tasks once the rolling sub-window reaches this usage (avoids half-finished tasks)
   sub_window_stop_pct: z.number().min(50).max(100).default(95),
   user_idle_minutes: z.number().min(1).default(15),
-  quiet_hours: z
-    .object({
-      enabled: z.boolean().default(true),
-      start: z.string().default("22:00"),
-      end: z.string().default("08:00"),
-      allow_daytime_if_expiring_within_hours: z.number().default(6)
-    })
-    .default(() => ({
-      enabled: true,
-      start: "22:00",
-      end: "08:00",
-      allow_daytime_if_expiring_within_hours: 6
-    })),
+  work_hours: WorkHoursSchema.default(() => WorkHoursSchema.parse({})),
+  // Slack in the plan, in rolling windows: work starts that much earlier than the quota strictly
+  // needs, so that a wave delayed by the user's own work or burning less than estimated costs nothing
+  margin_windows: z.number().int().min(0).max(5).default(1),
   watcher_interval_minutes: z.number().min(1).default(15)
 });
+
+export const GlobalScheduleConfigSchema = z.preprocess(legacyQuietHoursToWorkHours, ScheduleFieldsSchema);
 
 export const GlobalExecutionConfigSchema = z.object({
   max_parallel_workers: z.number().int().min(1).default(1),
@@ -170,6 +215,8 @@ export const LastKnownUsageSchema = z.object({
 // sub-window to learn how many primary points one full sub-window is worth.
 export const CalibrationRefSchema = z.object({
   provider: ProviderIdSchema,
+  // The model pool the reading belongs to, when the provider has one quota per model group
+  model: z.string().nullable().default(null),
   at: z.string().datetime(),
   subResetAt: z.string().datetime({ offset: true }),
   subUsedPct: z.number().min(0).max(100),
@@ -181,7 +228,8 @@ export const MachineStateSchema = z.object({
   activeProject: ActiveProjectSchema.nullable().default(null),
   activeRunPid: z.number().int().nullable().default(null),
   lastKnownUsage: LastKnownUsageSchema.nullable().default(null),
-  calibrationRef: CalibrationRefSchema.nullable().default(null)
+  // Last quota reading per model pool ("" when the provider has a single pool), for passive calibration
+  calibrationRefs: z.record(z.string(), CalibrationRefSchema).default({})
 });
 
 export type CalibrationRef = z.infer<typeof CalibrationRefSchema>;

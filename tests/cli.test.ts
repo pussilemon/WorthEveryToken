@@ -233,11 +233,16 @@ describe("wet command line", () => {
       expect(probe.stdout).toMatch(/\[rolling_5h\] rolling 5h · account · used 12% · resets /);
       expect(probe.stdout).toMatch(/\[weekly_all\] cycle 7d · account · used 39% · resets /);
       expect(probe.stdout).toContain("• Detected topology: 2-Tier Window (Macro-Cap + Rolling Window)");
-      expect(probe.stdout).toContain("One rolling window burns ~10% of the cycle (preset, will be measured)");
+      expect(probe.stdout).toContain("One rolling window holds ~10% of the cycle (preset, will be measured)");
+      expect(probe.stdout).toContain("Speed of the agent: not measured yet (assumed to fill each window)");
+      // The hours wet may work, shown as a week (the test configuration allows any hour)
+      expect(probe.stdout).toContain("Working hours (local time):");
+      expect(probe.stdout).toContain(`Wed  ${"█".repeat(48)}`);
       expect(probe.stdout).toContain("Adaptive Wave Plan:");
       expect(probe.stdout.match(/Wave \d+:/g)).toHaveLength(6);
       expect(probe.stdout).toContain("Zero-Bleed Hard Stop:");
-      expect(probe.stdout).toContain("(6 waves planned)");
+      // 60 points at 10 per window, started one window early in case of surprises
+      expect(probe.stdout).toContain("(6 waves planned, 1 window of margin)");
       // The reading is kept for `wet status` and for the times the provider cannot be reached
       expect(machineState().lastKnownUsage).toMatchObject({ provider: "custom", weeklyUsedPct: 39, window5hUsedPct: 12 });
 
@@ -250,8 +255,11 @@ describe("wet command line", () => {
         topology: "TWO_TIER_WINDOW",
         ratePerWindowPct: 10,
         rateSource: "preset",
-        plan: { action: "WAIT_UNTIL_START", wavesNeeded: 6, remainingPct: 60 }
+        pctPerWorkHour: 2,
+        workHours: { weekdays: ["00:00-24:00"], weekend: ["00:00-24:00"] },
+        plan: { action: "WAIT_UNTIL_START", wavesNeeded: 6, remainingPct: 60, expectedUnusedPct: 0 }
       });
+      expect(parsed.plan.waves).toHaveLength(6);
       expect(parsed.buckets.map((b: { id: string }) => b.id)).toEqual(["rolling_5h", "weekly_all"]);
       expect(Date.parse(parsed.plan.plannedStartAt)).toBeLessThan(Date.parse(parsed.plan.hardStopAt));
 
@@ -536,7 +544,7 @@ describe("wet command line", () => {
       writeFakeState(stateFile, { weeklyUsedPct: 39, weeklyResetAtMs: Date.now() + 100 * HOUR });
       const waiting = await wet(["watch", "--ignore-activity"]);
       expect(waiting.exitCode).toBe(0);
-      expect(waiting.stdout).toMatch(/^WAIT_UNTIL_START: Waiting for wave start at .* \(6 waves planned\)\.$/);
+      expect(waiting.stdout).toMatch(/^WAIT_UNTIL_START: Waiting for wave start at .* \(6 waves planned, 1 window of margin\)\.$/);
       expect(machineState().activeProject).toMatchObject({ status: "armed", cyclePeakUsedPct: 39 });
       expect(machineState().activeProject?.lastOutcome).toContain("WAIT_UNTIL_START");
       expect(machineState().activeRunPid).toBeNull();

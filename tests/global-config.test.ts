@@ -111,7 +111,7 @@ describe("global configuration store", () => {
 
   it("starts from a clean state when state.json is unreadable", () => {
     fs.writeFileSync(path.join(wetHome, "state.json"), "{ nope", "utf-8");
-    expect(loadMachineState()).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRef: null });
+    expect(loadMachineState()).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRefs: {} });
   });
 });
 

@@ -128,7 +128,11 @@ describe("typing wet in a repository", () => {
         ["confirm a weekly reset schedule", KEY.enter],
         ["Choose weekly subscription reset day", KEY.enter],
         ["Enter weekly reset time", KEY.enter],
-        ["Step 3/3", KEY.enter],
+        // The hours left to the user: the suggested ones, after a look at the preview
+        ["When may wet work?", KEY.enter],
+        ["Close to the reset", KEY.enter],
+        ["Use these hours?", KEY.enter],
+        ["Step 4/4", KEY.enter],
         ["Work on this repository", KEY.enter]
       ]);
 
@@ -136,6 +140,10 @@ describe("typing wet in a repository", () => {
       expect(result.screen).toContain("Welcome to WorthEveryToken (wet)");
       expect(result.screen).toContain("Custom provider needs its commands");
       expect(result.screen).toContain("Fallback Schedule Confirmed");
+      expect(result.screen).toContain("Step 3/4 — When may wet work? The other hours stay free for you.");
+      expect(result.screen).toContain("Your week");
+      expect(result.screen).toContain(`Sat  ${"█".repeat(48)}`);
+      expect(result.screen).toContain("What wet would do with the quota left now");
       expect(result.screen).toContain("systemd --user timer installed and enabled (runs every 15 minutes).");
       expect(result.screen).toContain(`"${path.basename(repo)}" is armed: the rest is automatic`);
       expect(result.screen).toContain("wet checks your quota every 15 minutes (that costs no tokens).");
@@ -144,7 +152,15 @@ describe("typing wet in a repository", () => {
       expect(result.screen).not.toContain("What would you like to do?");
 
       const config = yaml.parse(fs.readFileSync(path.join(wetHome, "config.yaml"), "utf-8"));
-      expect(config).toMatchObject({ provider: "custom", schedule: { fallback_schedule_confirmed: true, fallback_weekly_reset_day: "mon", fallback_weekly_reset_time: "08:00" } });
+      expect(config).toMatchObject({
+        provider: "custom",
+        schedule: {
+          fallback_schedule_confirmed: true,
+          fallback_weekly_reset_day: "mon",
+          fallback_weekly_reset_time: "08:00",
+          work_hours: { weekdays: ["22:00-08:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: 6 }
+        }
+      });
       expect(machineState().activeProject).toMatchObject({ repoPath: repo, status: "armed" });
       // The watcher that makes the rest automatic is in place and runs this very program
       expect(fs.readFileSync(path.join(unitDir(), "wet-watch.service"), "utf-8")).toContain(`${entry} watch`);
@@ -152,6 +168,34 @@ describe("typing wet in a repository", () => {
       expect(tools.systemctlCalls()).toContain("--user enable --now wet-watch.timer");
       // .wet/ is hidden and nothing in the repository was touched
       expect(await git(repo, "status", "--porcelain")).toBe("");
+    },
+    90_000
+  );
+
+  it(
+    "lets the user pick the hours wet may work, with a preview, from Settings",
+    async () => {
+      configured();
+      const erase = "\x7f".repeat(24);
+      const result = await session([
+        ["What would you like to do?", down(6) + KEY.enter],
+        ["What would you like to configure?", down(3) + KEY.enter],
+        // The machine allows any hour: the cursor starts there, one below are custom hours
+        ["When may wet work?", KEY.down + KEY.enter],
+        ["Monday to Friday", erase + "20:00-24:00, 0:00-7:00" + KEY.enter],
+        ["Saturday and Sunday", erase + "none" + KEY.enter],
+        ["Close to the reset", down(2) + KEY.enter],
+        ["Use these hours?", KEY.enter]
+      ]);
+
+      expect(result.exitCode).toBe(0);
+      expect(result.screen).toContain("Your week");
+      expect(result.screen).toContain(`Mon  ${"█".repeat(14)}${"·".repeat(26)}${"█".repeat(8)}`);
+      expect(result.screen).toContain(`Sun  ${"·".repeat(48)}`);
+      expect(result.screen).toContain("What wet would do with the quota left now");
+      expect(result.screen).toContain("Working hours saved:");
+      const config = yaml.parse(fs.readFileSync(path.join(wetHome, "config.yaml"), "utf-8"));
+      expect(config.schedule.work_hours).toEqual({ weekdays: ["20:00-24:00", "00:00-07:00"], weekend: [], anytime_before_reset_hours: 0 });
     },
     90_000
   );

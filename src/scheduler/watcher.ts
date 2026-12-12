@@ -26,7 +26,7 @@ export interface WatchTickResult {
 }
 
 export interface WatchTickOptions {
-  /** Skip the user-activity and quiet-hours guards (manual runs and tests) */
+  /** Skip the user-activity and working-hours guards (manual runs and tests) */
   ignoreActivity?: boolean;
   now?: Date;
   /** Minimum time between two quota probes while a wave runs (default: two minutes) */
@@ -165,10 +165,10 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       // A failed probe must not wipe out the figures of the last good one
       if (usage.buckets.length > 0 || !s.lastKnownUsage) s.lastKnownUsage = toLastKnownUsage(usage);
       if (assessment.bucketsOrigin === "live") {
-        s.calibrationRef = updatePassiveCalibration({
+        s.calibrationRefs = updatePassiveCalibration({
           provider: globalConfig.provider,
           topology,
-          ref: s.calibrationRef,
+          refs: s.calibrationRefs,
           now,
           engine: calibrationEngine,
           emaAlpha: globalConfig.calibration.ema_alpha
@@ -281,8 +281,8 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       return finish(
         {
           executed: false,
-          action: "WAIT_QUIET_HOURS",
-          reason: `Outside quiet hours: the next wave is planned for ${formatWhen(nextWave.plannedStartAt)}`
+          action: "WAIT_WORKING_HOURS",
+          reason: `Outside the working hours: the next wave is planned for ${formatWhen(nextWave.plannedStartAt)}`
         },
         { status: "armed", nextWakeAt: nextWave.plannedStartAt.toISOString() }
       );
@@ -366,6 +366,22 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
     const undatedStandBy = lockedResetAt ? null : new Date(Date.now() + 24 * 3600_000).toISOString();
     const productive = waveResult.tasksCompletedThisWave > 0;
     if (productive) fields.breakerTrips = 0;
+
+    // How fast the agent really burned its pool: the planner needs more hours when it is slower than the windows allow
+    const selectedPool = plan.selectedModel
+      ? topology.pools?.find((pool) => pool.model?.toLowerCase() === plan.selectedModel!.toLowerCase())
+      : undefined;
+    const poolUsedBefore = (selectedPool?.primary ?? topology.primaryBucket)?.usedPct ?? null;
+    if (topology.type !== "SINGLE_CYCLE_CAP" && poolUsedBefore !== null && live.primaryUsedPct !== null) {
+      calibrationEngine.recordHourlyBurn({
+        provider: globalConfig.provider,
+        model: topology.type === "MULTI_BUCKET_CASCADE" ? (plan.selectedModel ?? null) : null,
+        pctBefore: poolUsedBefore,
+        pctAfter: live.primaryUsedPct,
+        activeHours: (Date.now() - waveStartedMs) / 3600_000,
+        emaAlpha: globalConfig.calibration.ema_alpha
+      });
+    }
 
     if (
       topology.type === "SINGLE_CYCLE_CAP" &&

@@ -4,7 +4,7 @@ import os from "node:os";
 import { execa } from "execa";
 import type { ProviderId, WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
-import { getZonedDateParts } from "../utils/time.js";
+import { isWorkTime } from "./work-hours.js";
 import { getProviderHome } from "../utils/provider-home.js";
 
 export interface ActivityCheckResult {
@@ -270,61 +270,6 @@ export async function hasRecentRepoEdits(repoPath: string, idleMinutes = 10): Pr
   return false;
 }
 
-export interface QuietHoursOptions {
-  enabled: boolean;
-  start: string;
-  end: string;
-  allowDaytimeIfExpiringWithinHours?: number;
-  allow_daytime_if_expiring_within_hours?: number;
-  timezone?: string;
-}
-
-export function isInsideQuietHours(
-  now: Date,
-  quietHours: QuietHoursOptions,
-  hoursUntilExpiry?: number | null
-): boolean {
-  if (!quietHours.enabled) {
-    return true;
-  }
-
-  const parts = getZonedDateParts(now, quietHours.timezone ?? "local");
-
-  // Weekends are always quiet hours
-  if (parts.dayOfWeek === 0 || parts.dayOfWeek === 6) {
-    return true;
-  }
-
-  const allowExpiringHours =
-    quietHours.allowDaytimeIfExpiringWithinHours ??
-    quietHours.allow_daytime_if_expiring_within_hours ??
-    6;
-
-  // If expiring very soon (e.g. <= 6h), daytime work is permitted
-  if (
-    hoursUntilExpiry !== null &&
-    hoursUntilExpiry !== undefined &&
-    hoursUntilExpiry <= allowExpiringHours
-  ) {
-    return true;
-  }
-
-  const currentMinutes = parts.hour * 60 + parts.minute;
-
-  const [startHStr, startMStr] = quietHours.start.split(":");
-  const startMinutes = parseInt(startHStr ?? "22", 10) * 60 + parseInt(startMStr ?? "0", 10);
-
-  const [endHStr, endMStr] = quietHours.end.split(":");
-  const endMinutes = parseInt(endHStr ?? "8", 10) * 60 + parseInt(endMStr ?? "0", 10);
-
-  // If spans across midnight (e.g. 22:00 -> 08:00)
-  if (startMinutes > endMinutes) {
-    return currentMinutes >= startMinutes || currentMinutes < endMinutes;
-  }
-
-  return currentMinutes >= startMinutes && currentMinutes < endMinutes;
-}
-
 export interface CheckUserActivityOptions {
   ignoreAiLogs?: boolean;
 }
@@ -360,14 +305,9 @@ export async function checkUserActivity(
     return { active: true, reason: "Active human edits in repository" };
   }
 
-  // 4. Quiet hours check (honoring configured timezone)
-  const quietHoursConfig: QuietHoursOptions = {
-    ...config.schedule.quiet_hours,
-    timezone: config.schedule.timezone
-  };
-  const inQuietHours = isInsideQuietHours(new Date(), quietHoursConfig, hoursUntilExpiry);
-  if (!inQuietHours) {
-    return { active: true, reason: "Outside quiet hours window" };
+  // 4. The hours left to the user (honoring the configured timezone)
+  if (!isWorkTime(new Date(), config.schedule.work_hours, config.schedule.timezone, hoursUntilExpiry)) {
+    return { active: true, reason: "Outside the working hours (left to you)" };
   }
 
   return { active: false };

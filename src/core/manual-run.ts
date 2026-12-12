@@ -16,7 +16,7 @@ export interface ManualRunOptions {
 
 /**
  * An immediate session started by the user (`wet run`, menu). It does not wait for the planned
- * start and ignores quiet hours, but still stops cleanly when the rolling window or the cycle
+ * start and ignores the working hours, but still stops cleanly when the rolling window or the cycle
  * quota is about to run out, so no task is cut off half-way by a rate limit.
  * The caller holds the run lock.
  */

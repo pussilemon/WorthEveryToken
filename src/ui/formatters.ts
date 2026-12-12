@@ -1,7 +1,8 @@
 import pc from "picocolors";
 import type { WavePlan } from "../scheduler/wave-planner.js";
 import type { UsageSnapshot } from "../adapters/agent-adapter.js";
-import type { ActiveProject, QuotaBucket, QuotaTopologyType } from "../config/schema.js";
+import type { ActiveProject, QuotaBucket, QuotaTopologyType, WorkHours } from "../config/schema.js";
+import { describeWorkHours, renderWorkWeek } from "../scheduler/work-hours.js";
 import type { WatcherServiceStatus } from "../scheduler/service-installer.js";
 import { getVersion } from "../utils/version.js";
 import { formatWhen } from "../utils/time.js";
@@ -15,7 +16,7 @@ export function formatTopologyLabel(type?: QuotaTopologyType | null): string {
     case "SINGLE_CYCLE_CAP":
       return "Single-Cycle Cap (Continuous Session)";
     case "ROLLING_ONLY":
-      return "Rolling-Only (Quiet Hours Windows)";
+      return "Rolling-Only (working hours)";
     case "MULTI_BUCKET_CASCADE":
       return "Multi-Model Cascade (best model first)";
     default:
@@ -168,10 +169,12 @@ export function formatWaveTimelineTable(plan: WavePlan): string {
   for (const entry of plan.timeline) {
     const prefix = entry.due ? pc.green(" ▶ ") : "   ";
     const timeStr = entry.due ? "now" : formatWhen(entry.plannedStartAt);
+    const endStr = entry.endAt ? ` → ${formatWhen(entry.endAt)}` : "";
+    const workStr = entry.workHours !== undefined ? ` · ${entry.workHours}h of work` : "";
     const burnStr = `~${formatPct(entry.estimatedBurnPct)} of the cycle quota`;
     const modelTag = entry.model ? ` [${entry.model}]` : "";
     lines.push(
-      `${prefix}${pc.bold(`Wave ${entry.waveIndex}`)}: ${pc.cyan(timeStr)} (${pc.yellow(burnStr)})${modelTag}`
+      `${prefix}${pc.bold(`Wave ${entry.waveIndex}`)}: ${pc.cyan(`${timeStr}${endStr}`)}${workStr} (${pc.yellow(burnStr)})${modelTag}`
     );
   }
 
@@ -224,4 +227,45 @@ export function formatTable(rows: Array<Record<string, string | number>>, maxCel
   const widths = columns.map((column, i) => Math.max(column.length, ...cells.map((row) => row[i]!.length)));
   const line = (values: string[]): string => values.map((value, i) => value.padEnd(widths[i]!)).join("  ").trimEnd();
   return [pc.bold(line(columns)), pc.dim(widths.map((w) => "─".repeat(w)).join("  ")), ...cells.map(line)].join("\n");
+}
+
+/** The week at a glance: when wet may work (█) and the time left to the user (·). */
+export function formatWorkHoursPreview(hours: WorkHours): string {
+  const [axis, ...days] = renderWorkWeek(hours);
+  return [
+    pc.dim(axis!),
+    ...days.map((line) => line.slice(0, 5) + line.slice(5).replace(/█+/g, (m) => pc.green(m)).replace(/·+/g, (m) => pc.dim(m))),
+    `${pc.green("█")} wet may work   ${pc.dim("·")} left to you`,
+    pc.dim(describeWorkHours(hours))
+  ].join("\n");
+}
+
+/** What wet would do with the quota left, in a few short lines (the preview of the setup). */
+export function formatPlanPreview(plan: WavePlan): string {
+  if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") return "The reset time is unknown: nothing would run until it is known.";
+  if (plan.action === "QUOTA_ALREADY_BURNED" || plan.action === "STOP_BEFORE_RESET") {
+    return "Nothing is left to use in this cycle: these hours apply from the next one.";
+  }
+
+  const first = plan.timeline[0];
+  const last = plan.timeline[plan.timeline.length - 1];
+  const lines: string[] = [];
+  if (plan.action === "WAIT_UNTIL_START") lines.push(`Until ${formatWhen(plan.plannedStartAt)} the quota is all yours.`);
+  else if (first?.due) lines.push("There is quota to use: the work would start now.");
+  else if (first) lines.push(`The work would start ${formatWhen(first.plannedStartAt)}.`);
+  else lines.push(plan.summary);
+
+  for (const wave of plan.timeline) {
+    const end = wave.endAt ? ` → ${formatWhen(wave.endAt)}` : "";
+    const work = wave.workHours !== undefined ? `  ${wave.workHours}h` : "";
+    lines.push(`${String(wave.waveIndex).padStart(2)}. ${formatWhen(wave.plannedStartAt)}${end}${work}  ~${formatPct(wave.estimatedBurnPct)}`);
+  }
+  if (last?.endAt) {
+    const spareHours = (plan.hardStopAt.getTime() - last.endAt.getTime()) / 3600_000;
+    lines.push(`Done by ${formatWhen(last.endAt)}${spareHours >= 0.5 ? `, ${Math.round(spareHours)}h before the stop` : ""}.`);
+  }
+  if ((plan.expectedUnusedPct ?? 0) >= 1) {
+    lines.push(pc.yellow(`About ${formatPct(plan.expectedUnusedPct)} would expire unused: too few working hours left.`));
+  }
+  return lines.join("\n");
 }

@@ -17,7 +17,8 @@ import {
   releaseRunLock,
   updateMachineState
 } from "../config/global-store.js";
-import { type ProviderId, type WetGlobalConfig } from "../config/schema.js";
+import { WorkHoursSchema, type ProviderId, type WetGlobalConfig, type WorkHours } from "../config/schema.js";
+import { WORK_HOURS_PRESETS, describeWorkHours, parseRangeList } from "../scheduler/work-hours.js";
 import { getAdapter } from "../adapters/registry.js";
 import type { UsageSnapshot } from "../adapters/agent-adapter.js";
 import { assessSchedule, fromLastKnownUsage, toLastKnownUsage } from "../scheduler/planning.js";
@@ -34,6 +35,8 @@ import {
   formatUsageReport,
   formatTopologyLabel,
   formatStatusLabel,
+  formatPlanPreview,
+  formatWorkHoursPreview,
   formatWhen
 } from "./formatters.js";
 import type { WavePlan } from "../scheduler/wave-planner.js";
@@ -130,6 +133,92 @@ async function installWatcherWithFeedback(intervalMinutes: number): Promise<bool
   }
 }
 
+const sameRanges = (a: string[], b: string[]): boolean => a.length === b.length && a.every((range, i) => range === b[i]);
+
+/**
+ * Asks when wet may work (every other hour stays free for the user), shows the week and what wet
+ * would do with the quota left right now, and returns the hours the user confirmed (null: cancelled).
+ */
+export async function chooseWorkHours(params: {
+  globalConfig: WetGlobalConfig;
+  usage: UsageSnapshot | null;
+  step?: string;
+}): Promise<WorkHours | null> {
+  let current = params.globalConfig.schedule.work_hours;
+  for (;;) {
+    const hasDayExceptions = (["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const).some((day) => current[day] !== undefined);
+    const matching = hasDayExceptions
+      ? undefined
+      : WORK_HOURS_PRESETS.find((preset) => sameRanges(preset.hours.weekdays, current.weekdays) && sameRanges(preset.hours.weekend, current.weekend));
+    const choice = await p.select({
+      message: `${params.step ? `${params.step} — ` : ""}When may wet work? The other hours stay free for you.`,
+      options: [
+        ...WORK_HOURS_PRESETS.map((preset) => ({ value: preset.id, label: preset.label, hint: preset.hint })),
+        { value: "custom", label: "Custom hours", hint: "your own ranges for weekdays and for the weekend" }
+      ],
+      initialValue: matching?.id ?? "custom"
+    });
+    if (p.isCancel(choice)) return null;
+
+    let weekdays: string[];
+    let weekend: string[];
+    const preset = WORK_HOURS_PRESETS.find((candidate) => candidate.id === choice);
+    if (preset) {
+      ({ weekdays, weekend } = preset.hours);
+    } else {
+      const validate = (value: string | undefined) => {
+        try {
+          parseRangeList(value ?? "");
+          return undefined;
+        } catch (err: any) {
+          return `${err?.message ?? err}. Example: 22:00-08:00, 12:00-14:00 (or none)`;
+        }
+      };
+      const weekdayText = await p.text({
+        message: "Monday to Friday: when may wet work? (e.g. 22:00-08:00, 12:00-14:00; none = never)",
+        initialValue: current.weekdays.join(", ") || "none",
+        validate
+      });
+      if (p.isCancel(weekdayText)) return null;
+      const weekendText = await p.text({
+        message: "Saturday and Sunday: when may wet work? (00:00-24:00 = all day; none = never)",
+        initialValue: current.weekend.join(", ") || "none",
+        validate
+      });
+      if (p.isCancel(weekendText)) return null;
+      weekdays = parseRangeList(weekdayText);
+      weekend = parseRangeList(weekendText);
+    }
+
+    const anytime = await p.select({
+      message: "Close to the reset, may wet also work outside these hours, so the quota is not lost?",
+      options: [
+        { value: 6, label: "Yes, in the last 6 hours", hint: "recommended" },
+        { value: 12, label: "Yes, in the last 12 hours" },
+        { value: 0, label: "No, never outside these hours", hint: "what is left then expires" }
+      ],
+      initialValue: [0, 6, 12].includes(current.anytime_before_reset_hours) ? current.anytime_before_reset_hours : 6
+    });
+    if (p.isCancel(anytime)) return null;
+
+    const hours = WorkHoursSchema.parse({ weekdays, weekend, anytime_before_reset_hours: anytime });
+    p.note(formatWorkHoursPreview(hours), "Your week");
+    if (params.usage) {
+      const { plan } = assessSchedule({
+        globalConfig: { ...params.globalConfig, schedule: { ...params.globalConfig.schedule, work_hours: hours } },
+        machineState: loadMachineState(),
+        usage: params.usage
+      });
+      p.note(formatPlanPreview(plan), "What wet would do with the quota left now");
+    }
+
+    const accept = await p.confirm({ message: "Use these hours?", initialValue: true });
+    if (p.isCancel(accept)) return null;
+    if (accept) return hours;
+    current = hours;
+  }
+}
+
 export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConfig; armed: boolean }> {
   p.intro(pc.bold(pc.cyan(`Welcome to WorthEveryToken (wet) v${getVersion()} — Initial Setup`)));
 
@@ -177,7 +266,7 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
   const defaultProvider = hasClaude ? "claude" : hasCodex ? "codex" : hasAgy ? "agy" : hasGemini ? "gemini" : "claude";
 
   const selectedProvider = await p.select({
-    message: "Step 1/3 — Choose the active AI subscription to optimize:",
+    message: "Step 1/4 — Choose the active AI subscription to optimize:",
     options: providerOptions,
     initialValue: defaultProvider
   });
@@ -197,7 +286,7 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
   }
 
   // Step 2: Auto-detect live quota and topology
-  s.start(`Step 2/3 — Detecting quota, buckets, and topology for ${selectedProvider}...`);
+  s.start(`Step 2/4 — Detecting quota, buckets, and topology for ${selectedProvider}...`);
   const adapter = getAdapter(globalConfig.provider, globalConfig);
   const usage = await adapter.probeUsage();
   s.stop("Live detection complete.");
@@ -270,9 +359,17 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
     }
   }
 
-  // Step 3: the background watcher is what makes everything else automatic
+  // Step 3: the hours that belong to wet, with a preview of what it would do
+  const hours = await chooseWorkHours({ globalConfig, usage, step: "Step 3/4" });
+  if (hours === null) {
+    p.cancel("Setup cancelled.");
+    process.exit(0);
+  }
+  globalConfig.schedule.work_hours = hours;
+
+  // Step 4: the background watcher is what makes everything else automatic
   const installWatcher = await p.confirm({
-    message: "Step 3/3 — Install the background watcher (it starts the work by itself)?",
+    message: "Step 4/4 — Install the background watcher (it starts the work by itself)?",
     initialValue: true
   });
 
@@ -597,6 +694,7 @@ export async function runInteractiveMenu(): Promise<void> {
           { value: "provider", label: "Change active provider" },
           { value: "model", label: "Select AI model" },
           { value: "effort", label: "Reasoning effort" },
+          { value: "work_hours", label: "Working hours (when wet may work, with a preview)" },
           { value: "fallback_schedule", label: "Configure manual weekly reset fallback" },
           { value: "watcher_install", label: "Reinstall background watcher" },
           { value: "watcher_uninstall", label: "Remove background watcher" }
@@ -664,6 +762,13 @@ export async function runInteractiveMenu(): Promise<void> {
           globalConfig.reasoning_effort = effort as WetGlobalConfig["reasoning_effort"];
           saveGlobalConfig(globalConfig);
           p.outro(`Reasoning effort set to: ${globalConfig.reasoning_effort}`);
+        }
+      } else if (settingChoice === "work_hours") {
+        const hours = await chooseWorkHours({ globalConfig, usage });
+        if (hours) {
+          globalConfig.schedule.work_hours = hours;
+          saveGlobalConfig(globalConfig);
+          p.outro(`Working hours saved: ${describeWorkHours(hours)}`);
         }
       } else if (settingChoice === "fallback_schedule") {
         if (usage.buckets.length > 0) {

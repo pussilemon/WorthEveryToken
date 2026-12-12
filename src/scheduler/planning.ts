@@ -10,7 +10,7 @@ import type {
 import { buildSnapshot } from "../adapters/usage-parsers.js";
 import { CalibrationEngine } from "./calibration-engine.js";
 import { classifyTopology, synthesizeFallbackBuckets, type QuotaTopology } from "./quota-topology.js";
-import { computeExecutionPlan, type WavePlan, type WavePlannerConfig } from "./wave-planner.js";
+import { computeExecutionPlan, type PlanCalibration, type WavePlan, type WavePlannerConfig } from "./wave-planner.js";
 
 /** Where the quota figures used for planning come from. */
 export type BucketsOrigin = "live" | "last_known" | "manual_schedule" | "none";
@@ -25,6 +25,8 @@ export interface ScheduleAssessment {
   rate: number;
   rateSource: "observed" | "preset";
   rateSamples: number;
+  /** Points of the primary quota the agent burns per hour of work, once measured */
+  pctPerHour: number | null;
   /** The primary bucket whose reset ends the current cycle (the earliest one) */
   cycleBucket: QuotaBucket | null;
   cycleResetAt: Date | null;
@@ -41,7 +43,8 @@ export function plannerConfigFrom(globalConfig: WetGlobalConfig): Partial<WavePl
     hardStopBeforeResetMinutes: globalConfig.schedule.hard_stop_before_reset_minutes,
     minTaskReserveMinutes: globalConfig.schedule.min_task_reserve_minutes,
     subWindowStopPct: globalConfig.schedule.sub_window_stop_pct,
-    quietHours: globalConfig.schedule.quiet_hours,
+    workHours: globalConfig.schedule.work_hours,
+    marginWindows: globalConfig.schedule.margin_windows,
     timezone: globalConfig.schedule.timezone
   };
 }
@@ -135,17 +138,29 @@ export function assessSchedule(params: {
 
   const topology = classifyTopology(buckets);
   const tier = globalConfig.subscription_tier !== "auto" ? globalConfig.subscription_tier : (usage.plan ?? "auto");
-  const calibration = engine.getRateForProvider(globalConfig.provider, tier);
+  const toPlan = (rate: ReturnType<CalibrationEngine["getRateForProvider"]>): PlanCalibration => ({
+    primaryPctPerSubWindow: rate.rate,
+    ...(rate.pctPerHour ? { primaryPctPerHour: rate.pctPerHour } : {})
+  });
+  const providerRate = engine.getRateForProvider(globalConfig.provider, tier);
+  // A provider with one quota per model group has rates of its own for each group
+  const poolRates = new Map<string, ReturnType<CalibrationEngine["getRateForProvider"]>>();
+  if (topology.type === "MULTI_BUCKET_CASCADE") {
+    for (const pool of topology.pools ?? []) {
+      poolRates.set(pool.model ?? "", engine.getRateForProvider(globalConfig.provider, tier, pool.model));
+    }
+  }
 
   const plan = computeExecutionPlan({
     topology,
     calibration: {
-      primaryPctPerSubWindow: calibration.rate,
-      ...(calibration.pctPerHour ? { primaryPctPerHour: calibration.pctPerHour } : {})
+      ...toPlan(providerRate),
+      pools: Object.fromEntries([...poolRates].map(([key, rate]) => [key, toPlan(rate)]))
     },
     config: plannerConfigFrom(globalConfig),
     now
   });
+  const calibration = (plan.selectedModel !== undefined ? poolRates.get(plan.selectedModel ?? "") : undefined) ?? providerRate;
 
   const cycleBucket = findCycleBucket(topology);
   return {
@@ -157,6 +172,7 @@ export function assessSchedule(params: {
     rate: calibration.rate,
     rateSource: calibration.source,
     rateSamples: calibration.samples,
+    pctPerHour: calibration.pctPerHour ?? null,
     cycleBucket,
     cycleResetAt: cycleBucket?.resetAt ? new Date(cycleBucket.resetAt) : null,
     cycleUsedPct: cycleBucket ? cycleBucket.usedPct : null
@@ -166,49 +182,72 @@ export function assessSchedule(params: {
 /** Sub-window usage that must accumulate between two probes before the ratio is trusted. */
 const MIN_SUB_DELTA_PCT = 25;
 
+/** The pools whose ratio can be measured, keyed as the planner looks their rates up. */
+function calibrationPools(topology: QuotaTopology): Array<{ key: string; model: string | null; primary: QuotaBucket; sub: QuotaBucket }> {
+  if (topology.type === "TWO_TIER_WINDOW" && topology.primaryBucket && topology.subWindowBucket) {
+    return [{ key: "", model: null, primary: topology.primaryBucket, sub: topology.subWindowBucket }];
+  }
+  if (topology.type === "MULTI_BUCKET_CASCADE") {
+    return (topology.pools ?? [])
+      .filter((pool) => pool.primary && pool.subWindow)
+      .map((pool) => ({ key: pool.model ?? "", model: pool.model, primary: pool.primary!, sub: pool.subWindow! }));
+  }
+  return [];
+}
+
 /**
  * Passive calibration. Two probes inside the same sub-window show how many primary points were
  * burned for how much of the window, whoever did the work (wet or the user): the ratio is exactly
- * the figure the planner needs. Returns the reference sample to store for the next probe.
+ * the figure the planner needs. Each model pool is measured on its own. Returns the reference
+ * samples to store for the next probe.
  */
 export function updatePassiveCalibration(params: {
   provider: ProviderId;
   topology: QuotaTopology;
-  ref: CalibrationRef | null | undefined;
+  refs: Record<string, CalibrationRef> | null | undefined;
   now: Date;
   engine: CalibrationEngine;
   emaAlpha?: number;
-}): CalibrationRef | null {
-  const { provider, topology, ref, now, engine } = params;
-  const primary = topology.primaryBucket;
-  const sub = topology.subWindowBucket;
-  if (topology.type !== "TWO_TIER_WINDOW" || !primary?.resetAt || !sub?.resetAt) return null;
+}): Record<string, CalibrationRef> {
+  const { provider, topology, now, engine } = params;
+  const next: Record<string, CalibrationRef> = {};
 
-  const sample: CalibrationRef = {
-    provider,
-    at: now.toISOString(),
-    subResetAt: sub.resetAt,
-    subUsedPct: sub.usedPct,
-    primaryResetAt: primary.resetAt,
-    primaryUsedPct: primary.usedPct
-  };
-  if (!ref || ref.provider !== provider) return sample;
+  for (const { key, model, primary, sub } of calibrationPools(topology)) {
+    if (!primary.resetAt || !sub.resetAt) continue;
+    const sample: CalibrationRef = {
+      provider,
+      model,
+      at: now.toISOString(),
+      subResetAt: sub.resetAt,
+      subUsedPct: sub.usedPct,
+      primaryResetAt: primary.resetAt,
+      primaryUsedPct: primary.usedPct
+    };
+    const ref = params.refs?.[key];
+    next[key] = sample;
+    if (!ref || ref.provider !== provider || (ref.model ?? null) !== model) continue;
 
-  const sameSubWindow = Math.abs(Date.parse(ref.subResetAt) - Date.parse(sub.resetAt)) < 5 * 60_000;
-  const sameCycle = Math.abs(Date.parse(ref.primaryResetAt) - Date.parse(primary.resetAt)) < 60 * 60_000;
-  if (!sameSubWindow || !sameCycle) return sample;
+    const sameSubWindow = Math.abs(Date.parse(ref.subResetAt) - Date.parse(sub.resetAt)) < 5 * 60_000;
+    const sameCycle = Math.abs(Date.parse(ref.primaryResetAt) - Date.parse(primary.resetAt)) < 60 * 60_000;
+    if (!sameSubWindow || !sameCycle) continue;
 
-  const subDelta = sub.usedPct - ref.subUsedPct;
-  const primaryDelta = primary.usedPct - ref.primaryUsedPct;
-  if (subDelta < 0 || primaryDelta < 0) return sample;
-  if (subDelta < MIN_SUB_DELTA_PCT) return ref;
+    const subDelta = sub.usedPct - ref.subUsedPct;
+    const primaryDelta = primary.usedPct - ref.primaryUsedPct;
+    if (subDelta < 0 || primaryDelta < 0) continue;
+    if (subDelta < MIN_SUB_DELTA_PCT) {
+      // Too little yet: keep measuring from the older reading
+      next[key] = ref;
+      continue;
+    }
 
-  engine.recordObservedWave({
-    provider,
-    weeklyPctBefore: ref.primaryUsedPct,
-    weeklyPctAfter: primary.usedPct,
-    subWindowDeltaPct: subDelta,
-    emaAlpha: params.emaAlpha
-  });
-  return sample;
+    engine.recordObservedWave({
+      provider,
+      model,
+      weeklyPctBefore: ref.primaryUsedPct,
+      weeklyPctAfter: primary.usedPct,
+      subWindowDeltaPct: subDelta,
+      emaAlpha: params.emaAlpha
+    });
+  }
+  return next;
 }

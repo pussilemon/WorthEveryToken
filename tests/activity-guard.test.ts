@@ -4,7 +4,6 @@ import path from "node:path";
 import os from "node:os";
 import { execa } from "execa";
 import {
-  isInsideQuietHours,
   hasRecentRepoEdits,
   hasRecentAiLogWrites,
   hasInteractiveCliProcess,
@@ -78,77 +77,6 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
         spy.mockRestore();
         fs.rmSync(mockHome, { recursive: true, force: true });
       }
-    });
-  });
-
-  describe("isInsideQuietHours", () => {
-    it("should return true when quiet hours are disabled", () => {
-      const now = new Date("2026-11-25T14:00:00Z"); // Wednesday 14:00
-      const quiet = {
-        enabled: false,
-        start: "22:00",
-        end: "08:00",
-        allow_daytime_if_expiring_within_hours: 6
-      };
-      expect(isInsideQuietHours(now, quiet)).toBe(true);
-    });
-
-    it("should return true on weekends regardless of hour", () => {
-      // 2026-11-28 is Saturday
-      const saturdayNoon = new Date("2026-11-28T12:00:00Z");
-      const quiet = {
-        enabled: true,
-        start: "22:00",
-        end: "08:00",
-        allow_daytime_if_expiring_within_hours: 6
-      };
-      expect(isInsideQuietHours(saturdayNoon, quiet)).toBe(true);
-
-      // 2026-11-29 is Sunday
-      const sundayNoon = new Date("2026-11-29T15:00:00Z");
-      expect(isInsideQuietHours(sundayNoon, quiet)).toBe(true);
-    });
-
-    it("should return true during nighttime window across midnight", () => {
-      // Wednesday at 23:30 (local time)
-      const lateNight = new Date(2026, 10, 25, 23, 30, 0); // Month is 0-indexed: 10 = Nov
-      const quiet = {
-        enabled: true,
-        start: "22:00",
-        end: "08:00",
-        allow_daytime_if_expiring_within_hours: 6
-      };
-      expect(isInsideQuietHours(lateNight, quiet)).toBe(true);
-
-      // Early morning at 05:00
-      const earlyMorning = new Date(2026, 10, 25, 5, 0, 0);
-      expect(isInsideQuietHours(earlyMorning, quiet)).toBe(true);
-    });
-
-    it("should return false during daytime on a weekday", () => {
-      // Wednesday at 14:00 (local time)
-      const daytime = new Date(2026, 10, 25, 14, 0, 0);
-      const quiet = {
-        enabled: true,
-        start: "22:00",
-        end: "08:00",
-        allow_daytime_if_expiring_within_hours: 6
-      };
-      expect(isInsideQuietHours(daytime, quiet)).toBe(false);
-    });
-
-    it("should return true during daytime if expiring within allow_daytime_if_expiring_within_hours", () => {
-      const daytime = new Date(2026, 10, 25, 14, 0, 0);
-      const quiet = {
-        enabled: true,
-        start: "22:00",
-        end: "08:00",
-        allow_daytime_if_expiring_within_hours: 6
-      };
-      // Quota expires in 4 hours (< 6h limit)
-      expect(isInsideQuietHours(daytime, quiet, 4)).toBe(true);
-      // Quota expires in 12 hours (> 6h limit)
-      expect(isInsideQuietHours(daytime, quiet, 12)).toBe(false);
     });
   });
 
@@ -263,7 +191,7 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
     });
   });
 
-  describe("multi-provider AI log detection & timezone quiet hours", () => {
+  describe("multi-provider AI log detection", () => {
     it("should detect recent AI activity for agy, codex, and gemini logs", () => {
       const mockHome = fs.mkdtempSync(path.join(os.tmpdir(), "wet-ai-logs-home-"));
       const spy = vi.spyOn(os, "homedir").mockReturnValue(mockHome);
@@ -291,22 +219,6 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
         fs.rmSync(mockHome, { recursive: true, force: true });
       }
     });
-
-    it("should evaluate isInsideQuietHours honoring explicit IANA timezone (e.g. UTC)", () => {
-      // 2026-11-25T23:30:00Z is Wednesday 23:30 UTC (inside 22:00-08:00 UTC) and Wednesday 18:30 EST (outside)
-      const instant = new Date("2026-11-25T23:30:00Z");
-      expect(
-        isInsideQuietHours(instant, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC" })
-      ).toBe(true);
-      expect(
-        isInsideQuietHours(instant, {
-          enabled: true,
-          start: "22:00",
-          end: "08:00",
-          timezone: "America/New_York"
-        })
-      ).toBe(false);
-    });
   });
 
   describe("checkUserActivity", () => {
@@ -314,12 +226,7 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       GlobalConfigSchema.parse({
         provider: "custom",
         schedule: {
-          quiet_hours: {
-            enabled: false,
-            start: "22:00",
-            end: "08:00",
-            allow_daytime_if_expiring_within_hours: 6
-          }
+          work_hours: { weekdays: ["00:00-24:00"], weekend: ["00:00-24:00"] }
         }
       });
 
@@ -332,7 +239,7 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       expect(result.reason).toBe("Active human edits in repository");
     });
 
-    it("should return active: false when system is idle and quiet hours satisfied", async () => {
+    it("should return active: false when system is idle inside the working hours", async () => {
       const oldTime = new Date(Date.now() - 3600_000);
       fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), oldTime, oldTime);
 
@@ -345,19 +252,18 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
     it("keeps out of the way during working hours unless the quota is about to expire", async () => {
       const oldTime = new Date(Date.now() - 3600_000);
       fs.utimesSync(path.join(tmpRepo, ".git", "logs", "HEAD"), oldTime, oldTime);
-      // Quiet hours that never include the present moment on a weekday
+      // Working hours that never include the present moment
       const hour = new Date().getHours();
       const start = `${String((hour + 2) % 24).padStart(2, "0")}:00`;
       const end = `${String((hour + 3) % 24).padStart(2, "0")}:00`;
       const config = GlobalConfigSchema.parse({
         provider: "custom",
-        schedule: { quiet_hours: { enabled: true, start, end, allow_daytime_if_expiring_within_hours: 6 } }
+        schedule: { work_hours: { weekdays: [`${start}-${end}`], weekend: [`${start}-${end}`], anytime_before_reset_hours: 6 } }
       });
-      const weekend = [0, 6].includes(new Date().getDay());
 
       const far = await checkUserActivity(tmpRepo, "custom", config, 48);
-      expect(far.active).toBe(!weekend);
-      if (!weekend) expect(far.reason).toBe("Outside quiet hours window");
+      expect(far.active).toBe(true);
+      expect(far.reason).toBe("Outside the working hours (left to you)");
       // Six hours or less before the reset the quota would be lost: work anyway
       expect((await checkUserActivity(tmpRepo, "custom", config, 3)).active).toBe(false);
     });

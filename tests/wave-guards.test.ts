@@ -3,7 +3,7 @@ import { createWaveGuards } from "../src/scheduler/wave-guards.js";
 import { GlobalConfigSchema } from "../src/config/schema.js";
 import { bucket, makeAdapter, twoTierBuckets, usageOf } from "./helpers.js";
 
-const config = GlobalConfigSchema.parse({ provider: "custom", schedule: { quiet_hours: { enabled: false } } });
+const config = GlobalConfigSchema.parse({ provider: "custom", schedule: { work_hours: { weekdays: ["00:00-24:00"] } } });
 
 function guardsFor(params: {
   weekly?: number;

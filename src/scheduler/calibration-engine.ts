@@ -33,6 +33,14 @@ export const BUILTIN_PRESETS: Record<string, number> = {
   "default": 10
 };
 
+/**
+ * Where a rate is stored: the provider, or provider/model for a provider with one quota per model
+ * group (agy: gemini and claude), whose groups burn at different rates.
+ */
+export function calibrationKey(provider: ProviderId, model?: string | null): string {
+  return model ? `${provider}/${model.toLowerCase()}` : provider;
+}
+
 export class CalibrationEngine {
   private readonly calibrationPath: string;
 
@@ -79,23 +87,59 @@ export class CalibrationEngine {
    */
   public getRateForProvider(
     provider: ProviderId,
-    tier = "auto"
+    tier = "auto",
+    model?: string | null
   ): { rate: number; source: "observed" | "preset"; pctPerHour?: number; samples: number } {
-    const observed = this.loadCalibration().rates[provider];
-    if (observed && observed.source === "observed") {
-      return {
-        rate: observed.weeklyPctPer5hWave,
-        source: "observed",
-        samples: observed.samples,
-        ...(typeof observed.primaryPctPerHour === "number" && observed.primaryPctPerHour > 0
-          ? { pctPerHour: observed.primaryPctPerHour }
-          : {})
-      };
+    const entry = this.loadCalibration().rates[calibrationKey(provider, model)];
+    // How fast the agent really burns is measured on its own, even before the window ratio is known
+    const pctPerHour =
+      entry && typeof entry.primaryPctPerHour === "number" && entry.primaryPctPerHour > 0 ? { pctPerHour: entry.primaryPctPerHour } : {};
+    if (entry && entry.source === "observed") {
+      return { rate: entry.weeklyPctPer5hWave, source: "observed", samples: entry.samples, ...pctPerHour };
     }
 
     const preset =
       (tier !== "auto" ? BUILTIN_PRESETS[tier] : undefined) ?? BUILTIN_PRESETS[provider] ?? BUILTIN_PRESETS["default"]!;
-    return { rate: preset, source: "preset", samples: 0 };
+    return { rate: preset, source: "preset", samples: 0, ...pctPerHour };
+  }
+
+  /**
+   * Feeds how fast the agent burned the cycle quota during a wave: `pctAfter - pctBefore` points in
+   * `activeHours` of work. Only the hourly rate changes; the window ratio is measured passively.
+   */
+  public recordHourlyBurn(params: {
+    provider: ProviderId;
+    model?: string | null;
+    pctBefore: number;
+    pctAfter: number;
+    activeHours: number;
+    emaAlpha?: number;
+  }): number | null {
+    const delta = params.pctAfter - params.pctBefore;
+    // Too short or too little to say anything
+    if (!(params.activeHours >= 0.3) || !(delta >= 1)) return null;
+    const observed = delta / params.activeHours;
+    if (!Number.isFinite(observed) || observed > 100) return null;
+
+    const alpha = params.emaAlpha ?? 0.4;
+    const key = calibrationKey(params.provider, params.model);
+    const calib = this.loadCalibration();
+    const existing = calib.rates[key];
+    const previous = existing?.primaryPctPerHour;
+    const pctPerHour = Number((previous ? alpha * observed + (1 - alpha) * previous : observed).toFixed(2));
+    calib.rates[key] = existing
+      ? { ...existing, primaryPctPerHour: pctPerHour, lastUpdated: new Date().toISOString() }
+      : {
+          // No window ratio measured yet: the preset stands in for it and stays marked as a preset
+          weeklyPctPer5hWave: BUILTIN_PRESETS[params.provider] ?? BUILTIN_PRESETS["default"]!,
+          primaryPctPerHour: pctPerHour,
+          source: "preset",
+          samples: 0,
+          lastUpdated: new Date().toISOString()
+        };
+    this.saveCalibration(calib);
+    logger.info({ key, observed, pctPerHour }, "Updated the measured hourly burn");
+    return pctPerHour;
   }
 
   /**
@@ -105,6 +149,8 @@ export class CalibrationEngine {
    */
   public recordObservedWave(params: {
     provider: ProviderId;
+    /** The model pool measured, for a provider with one quota per model group */
+    model?: string | null;
     weeklyPctBefore: number;
     weeklyPctAfter: number;
     subWindowDeltaPct?: number;
@@ -127,20 +173,21 @@ export class CalibrationEngine {
       return null;
     }
 
+    const key = calibrationKey(provider, params.model);
     const calib = this.loadCalibration();
-    const existing = calib.rates[provider];
+    const existing = calib.rates[key];
     const hasObserved = existing && existing.source === "observed";
 
     const newRate = Number((hasObserved ? alpha * delta + (1 - alpha) * existing.weeklyPctPer5hWave : delta).toFixed(2));
     const samples = hasObserved ? existing.samples + 1 : 1;
 
-    let pctPerHour = hasObserved ? existing.primaryPctPerHour : undefined;
+    let pctPerHour = existing?.primaryPctPerHour;
     if (params.activeHours && params.activeHours >= 0.3 && primaryDelta >= 1) {
       const observedPerHour = primaryDelta / params.activeHours;
       pctPerHour = Number((pctPerHour ? alpha * observedPerHour + (1 - alpha) * pctPerHour : observedPerHour).toFixed(2));
     }
 
-    calib.rates[provider] = {
+    calib.rates[key] = {
       weeklyPctPer5hWave: newRate,
       ...(pctPerHour ? { primaryPctPerHour: pctPerHour } : {}),
       source: "observed",
@@ -149,7 +196,7 @@ export class CalibrationEngine {
     };
 
     this.saveCalibration(calib);
-    logger.info({ provider, delta, newRate, samples }, "Updated EMA rate calibration for provider");
+    logger.info({ key, delta, newRate, samples }, "Updated EMA rate calibration for provider");
 
     return newRate;
   }

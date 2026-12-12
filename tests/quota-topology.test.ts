@@ -6,7 +6,7 @@ import {
   calculateNextFallbackReset
 } from "../src/scheduler/quota-topology.js";
 import { computeExecutionPlan } from "../src/scheduler/wave-planner.js";
-import { GlobalConfigSchema, type QuotaBucket } from "../src/config/schema.js";
+import { GlobalConfigSchema, WorkHoursSchema, type QuotaBucket } from "../src/config/schema.js";
 
 describe("QuotaTopology Engine", () => {
   describe("classifyTopology", () => {
@@ -243,8 +243,8 @@ describe("QuotaTopology Engine", () => {
       expect(plan.hardStopAt.getTime()).toBe(dailyReset.getTime() - 20 * 60_000);
     });
 
-    it("should compute execution plan for ROLLING_ONLY in quiet hours", () => {
-      const now = new Date("2026-11-20T03:00:00Z"); // 3 AM (within quiet hours 01:00-07:00)
+    it("should compute execution plan for ROLLING_ONLY inside the working hours", () => {
+      const now = new Date("2026-11-20T03:00:00Z"); // 3 AM on a Friday (within working hours 01:00-07:00)
       const topology = classifyTopology([
         {
           id: "sub",
@@ -264,12 +264,8 @@ describe("QuotaTopology Engine", () => {
         calibration: { primaryPctPerSubWindow: 20 },
         config: {
           targetWeeklyBurnPct: 99,
-          quietHours: {
-            enabled: true,
-            start: "01:00",
-            end: "07:00",
-            allowDaytimeIfExpiringWithinHours: 6
-          }
+          timezone: "UTC",
+          workHours: WorkHoursSchema.parse({ weekdays: ["01:00-07:00"] })
         },
         now
       });
@@ -390,7 +386,7 @@ describe("QuotaTopology Engine", () => {
           waveBufferMinutes: 15,
           hardStopBeforeResetMinutes: 20,
           minTaskReserveMinutes: 6,
-          quietHours: baseConfig.schedule.quiet_hours
+          workHours: baseConfig.schedule.work_hours
         },
         now
       });
@@ -428,7 +424,7 @@ describe("QuotaTopology Engine", () => {
           waveBufferMinutes: 15,
           hardStopBeforeResetMinutes: 20,
           minTaskReserveMinutes: 6,
-          quietHours: confirmedConfig.schedule.quiet_hours
+          workHours: confirmedConfig.schedule.work_hours
         },
         now
       });

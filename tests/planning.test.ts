@@ -20,7 +20,7 @@ describe("schedule assessment", () => {
   const now = new Date("2026-12-07T12:00:00Z"); // a Monday
   const config = GlobalConfigSchema.parse({
     provider: "claude",
-    schedule: { quiet_hours: { enabled: false } }
+    schedule: { work_hours: { weekdays: ["00:00-24:00"] } }
   });
 
   beforeEach(() => {
@@ -36,12 +36,33 @@ describe("schedule assessment", () => {
     expect(a.topology.type).toBe("TWO_TIER_WINDOW");
     expect(a.rateSource).toBe("preset");
     expect(a.rate).toBe(12);
-    // 39 points left at 12 per window: 4 waves of 5 hours, plus the buffer
-    expect(a.plan.wavesNeeded).toBe(4);
+    // No hourly speed measured yet: a full window per 5 hours of work sets the pace
+    expect(a.pctPerHour).toBeNull();
+    // 39 points left plus one window of margin (12), at 2.4 points an hour: 21h15m of work
+    // before the hard stop (20 minutes before the reset), plus the 15-minute buffer
+    const hardStop = now.getTime() + 100 * 3600_000 - 20 * 60_000;
     expect(a.plan.action).toBe("WAIT_UNTIL_START");
-    expect(a.plan.plannedStartAt.toISOString()).toBe(new Date(now.getTime() + (100 - 20) * 3600_000 - 15 * 60_000).toISOString());
+    expect(a.plan.plannedStartAt.toISOString()).toBe(new Date(hardStop - (21.25 * 60 + 15) * 60_000).toISOString());
+    // Four waves burn the 39 points; the window after them is the margin
+    expect(a.plan.wavesNeeded).toBe(4);
     expect(a.cycleUsedPct).toBe(60);
     expect(a.cycleResetAt?.getTime()).toBe(now.getTime() + 100 * 3600_000);
+  });
+
+  it("starts earlier when the agent was measured burning slower than a window allows", () => {
+    const usage = usageOf(twoTierBuckets({ now, weeklyUsedPct: 60, weeklyResetInHours: 100, subUsedPct: 10 }), "claude");
+    // 6 points in 5 hours of work: 1.2 an hour, half of what a window would allow
+    expect(engine.recordHourlyBurn({ provider: "claude", pctBefore: 10, pctAfter: 16, activeHours: 5 })).toBe(1.2);
+    const a = assessSchedule({ globalConfig: config, usage, now, calibration: engine });
+    expect(a.rateSource).toBe("preset");
+    expect(a.pctPerHour).toBe(1.2);
+    // 51 points at 1.2 an hour: 42h30m of work plus the buffer, and one more 15-minute step
+    // back for the two minutes wet waits between one rolling window and the next
+    const hardStop = now.getTime() + 100 * 3600_000 - 20 * 60_000;
+    expect(a.plan.plannedStartAt.toISOString()).toBe(new Date(hardStop - (42.5 * 60 + 30) * 60_000).toISOString());
+    // Too short or too little to learn from
+    expect(engine.recordHourlyBurn({ provider: "claude", pctBefore: 10, pctAfter: 30, activeHours: 0.1 })).toBeNull();
+    expect(engine.recordHourlyBurn({ provider: "claude", pctBefore: 10, pctAfter: 10.5, activeHours: 2 })).toBeNull();
   });
 
   it("uses the plan reported by the provider to pick a preset, and measured rates when available", () => {
@@ -105,7 +126,7 @@ describe("schedule assessment", () => {
         fallback_weekly_reset_day: "tue",
         fallback_weekly_reset_time: "09:00",
         timezone: "UTC",
-        quiet_hours: { enabled: false }
+        work_hours: { weekdays: ["00:00-24:00"] }
       }
     });
     const a = assessSchedule({ globalConfig: manual, usage: usageOf([], "gemini"), now, calibration: engine });
@@ -113,10 +134,11 @@ describe("schedule assessment", () => {
     expect(a.topology.type).toBe("TWO_TIER_WINDOW");
     expect(a.cycleResetAt?.toISOString()).toBe("2026-12-08T09:00:00.000Z");
     expect(a.rate).toBe(14);
-    // Nothing is known about usage, so the whole quota is assumed to be left: 8 windows are
-    // needed and only 21 hours remain
-    expect(a.plan.wavesNeeded).toBe(8);
+    // Nothing is known about usage, so the whole quota is assumed to be left: about 7 windows
+    // would be needed and only 20h40m remain, so wet starts now and part of it will expire
     expect(a.plan.action).toBe("START_WAVE_NOW");
+    expect(a.plan.wavesNeeded).toBe(5);
+    expect(a.plan.expectedUnusedPct).toBeGreaterThan(35);
   });
 
   it("ends the cycle at the earliest reset when every model has its own cap", () => {
@@ -155,8 +177,8 @@ describe("passive calibration", () => {
   });
   afterEach(() => removeDir(dir));
 
-  const step = (ref: CalibrationRef | null, weekly: number, sub: number, subResetInHours = 3) =>
-    updatePassiveCalibration({ provider: "claude", topology: topologyAt(weekly, sub, subResetInHours), ref, now: t0, engine });
+  const step = (ref: CalibrationRef | null | undefined, weekly: number, sub: number, subResetInHours = 3) =>
+    updatePassiveCalibration({ provider: "claude", topology: topologyAt(weekly, sub, subResetInHours), refs: ref ? { "": ref } : {}, now: t0, engine })[""];
 
   it("learns how many cycle points one rolling window is worth from two probes of the same window", () => {
     const first = step(null, 10, 5);
@@ -196,10 +218,32 @@ describe("passive calibration", () => {
     expect(engine.getRateForProvider("claude").source).toBe("preset");
   });
 
+  it("measures every model pool on its own", () => {
+    const at = (hours: number) => new Date(t0.getTime() + hours * 3600_000).toISOString();
+    const pools = (gemini: [number, number], other: [number, number]) =>
+      classifyTopology([
+        bucket({ id: "gemini-week", model: "Gemini-Pro", role: "primary", usedPct: gemini[0], resetAt: at(100) }),
+        bucket({ id: "gemini-5h", model: "Gemini-Pro", role: "sub_window", usedPct: gemini[1], resetAt: at(3) }),
+        bucket({ id: "other-week", model: "claude-opus", role: "primary", usedPct: other[0], resetAt: at(120) }),
+        bucket({ id: "other-5h", model: "claude-opus", role: "sub_window", usedPct: other[1], resetAt: at(4) })
+      ]);
+    const first = updatePassiveCalibration({ provider: "agy", topology: pools([10, 5], [20, 0]), refs: {}, now: t0, engine });
+    expect(Object.keys(first).sort()).toEqual(["Gemini-Pro", "claude-opus"]);
+    expect(first["Gemini-Pro"]).toMatchObject({ model: "Gemini-Pro", primaryUsedPct: 10 });
+
+    const second = updatePassiveCalibration({ provider: "agy", topology: pools([16.5, 55], [20, 0]), refs: first, now: t0, engine });
+    // Only the Gemini pool moved: its rate is learned, the other keeps waiting on its first reading
+    expect(engine.getRateForProvider("agy", "auto", "Gemini-Pro")).toMatchObject({ source: "observed", rate: 13 });
+    expect(engine.getRateForProvider("agy", "auto", "gemini-pro").source).toBe("observed");
+    expect(engine.getRateForProvider("agy", "auto", "claude-opus").source).toBe("preset");
+    expect(engine.getRateForProvider("agy").source).toBe("preset");
+    expect(second["claude-opus"]).toBe(first["claude-opus"]);
+  });
+
   it("needs both a cycle cap and a rolling window with known resets", () => {
     const single = classifyTopology([bucket({ id: "weekly", usedPct: 10, resetAt: "2026-12-12T00:00:00.000Z" })]);
-    expect(updatePassiveCalibration({ provider: "claude", topology: single, ref: null, now: t0, engine })).toBeNull();
+    expect(updatePassiveCalibration({ provider: "claude", topology: single, refs: null, now: t0, engine })).toEqual({});
     const noSubReset = classifyTopology(twoTierBuckets({ now: t0, weeklyUsedPct: 10, weeklyResetInHours: 100, subUsedPct: 5, subResetInHours: null }));
-    expect(updatePassiveCalibration({ provider: "claude", topology: noSubReset, ref: null, now: t0, engine })).toBeNull();
+    expect(updatePassiveCalibration({ provider: "claude", topology: noSubReset, refs: null, now: t0, engine })).toEqual({});
   });
 });

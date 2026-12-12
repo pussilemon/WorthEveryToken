@@ -109,7 +109,8 @@ describe("global configuration schema", () => {
       hard_stop_before_reset_minutes: 20,
       sub_window_stop_pct: 95,
       watcher_interval_minutes: 15,
-      quiet_hours: { enabled: true, start: "22:00", end: "08:00", allow_daytime_if_expiring_within_hours: 6 }
+      margin_windows: 1,
+      work_hours: { weekdays: ["22:00-08:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: 6 }
     });
     expect(config.execution).toEqual({
       max_parallel_workers: 1,
@@ -192,7 +193,7 @@ describe("backlog schema", () => {
 
 describe("machine state schema", () => {
   it("defaults to an idle machine and accepts every project status", () => {
-    expect(MachineStateSchema.parse({})).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRef: null });
+    expect(MachineStateSchema.parse({})).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRefs: {} });
     const project = ActiveProjectSchema.parse({ repoPath: "/r", repoName: "r", armedAt: "2026-12-07T08:00:00.000Z", status: "cooling_down" });
     expect(project).toMatchObject({ breakerTrips: 0, lastOutcome: null, lastTickAt: null, auditPassCount: 0, nextWakeAt: null });
     expect(ActiveProjectSchema.safeParse({ ...project, status: "sleeping" }).success).toBe(false);

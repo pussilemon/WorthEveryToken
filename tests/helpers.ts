@@ -239,7 +239,7 @@ export function fakeProviderConfig(overrides: Record<string, unknown> = {}): Wet
       exec_args: [FAKE_PROVIDER, "exec", "{{PROMPT}}"],
       usage_cmd: `"${process.execPath}" "${FAKE_PROVIDER}" usage`
     },
-    schedule: { quiet_hours: { enabled: false, start: "22:00", end: "08:00", allow_daytime_if_expiring_within_hours: 6 } },
+    schedule: { work_hours: { weekdays: ["00:00-24:00"], weekend: ["00:00-24:00"] } },
     ...overrides
   };
   return GlobalConfigSchema.parse(base);

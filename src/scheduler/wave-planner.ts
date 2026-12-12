@@ -1,6 +1,16 @@
 import type { QuotaPool, QuotaTopology } from "./quota-topology.js";
-import { isInsideQuietHours, type QuietHoursOptions } from "./activity-guard.js";
-import { formatWhen, getZonedDateParts, zonedWallTimeToUtc } from "../utils/time.js";
+import type { WorkHours } from "../config/schema.js";
+import {
+  ANY_TIME,
+  addWorkTime,
+  latestStartWithWork,
+  nextWorkStart,
+  previousWorkMoment,
+  workIntervals,
+  workTimeBetween,
+  type Interval
+} from "./work-hours.js";
+import { formatWhen } from "../utils/time.js";
 
 export interface WavePlannerConfig {
   targetWeeklyBurnPct: number;
@@ -10,7 +20,10 @@ export interface WavePlannerConfig {
   minTaskReserveMinutes?: number;
   /** Usage of the rolling sub-window from which no new work is started (default 95) */
   subWindowStopPct?: number;
-  quietHours?: QuietHoursOptions;
+  /** When wet may work (default: any time) */
+  workHours?: WorkHours;
+  /** Slack, in rolling windows: work starts that much earlier than the quota strictly needs (default 1) */
+  marginWindows?: number;
   timezone?: string;
 }
 
@@ -27,6 +40,10 @@ export interface WaveTimelineEntry {
   plannedStartAt: Date;
   estimatedBurnPct: number;
   description: string;
+  /** When the work of this wave is expected to end */
+  endAt?: Date;
+  /** Hours of work in this wave (the rest of its rolling window falls outside the working hours) */
+  workHours?: number;
   model?: string | null;
   /** True for the wave that is due right now */
   due?: boolean;
@@ -49,14 +66,23 @@ export interface WavePlan {
   selectedModel?: string | null;
   /** Share of the cycle quota that will probably expire unused (started late, or burning slowly) */
   expectedUnusedPct?: number;
+  /** Points of the cycle quota planned per hour of work (the window cap, or the measured speed if slower) */
+  pctPerWorkHour?: number;
+}
+
+export interface PlanCalibration {
+  /** Points of the cycle quota that one full rolling window holds */
+  primaryPctPerSubWindow: number;
+  /** Points of the cycle quota the agent burns per hour of work, when measured */
+  primaryPctPerHour?: number;
+  avgActiveMinutesPerWave?: number;
 }
 
 export interface ExecutionPlanInput {
   topology: QuotaTopology;
-  calibration: {
-    primaryPctPerSubWindow: number;
-    primaryPctPerHour?: number;
-    avgActiveMinutesPerWave?: number;
+  calibration: PlanCalibration & {
+    /** Per model pool ("" for a provider with a single pool), when measured separately */
+    pools?: Record<string, PlanCalibration>;
   };
   config: Partial<WavePlannerConfig>;
   now: Date;
@@ -86,101 +112,108 @@ function failClosed(now: Date, summary: string): WavePlan {
   };
 }
 
-function resolveQuietHours(config: Partial<WavePlannerConfig>): QuietHoursOptions | undefined {
-  if (!config.quietHours) return undefined;
-  return { ...config.quietHours, timezone: config.quietHours.timezone ?? config.timezone ?? "local" };
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+/** A rolling window that has just reset is used two minutes later, never on the dot */
+const WINDOW_RESET_GRACE_MS = 2 * MINUTE_MS;
+
+/** The working time from `from` to `to`, as intervals (any time when no working hours are set). */
+function workIntervalsFor(config: Partial<WavePlannerConfig>, from: Date, to: Date, expiryAt: Date | null): Interval[] {
+  return workIntervals(from, to, config.workHours ?? ANY_TIME, config.timezone ?? "local", expiryAt);
+}
+
+interface WaveSimulation {
+  waves: WaveTimelineEntry[];
+  /** What the waves planned can burn at most, whatever is left of the quota */
+  capacityPct: number;
+  plannedPct: number;
 }
 
 /**
- * Latest moment to start so that `leadMs` of *usable* time fits before the deadline. Without quiet
- * hours every hour is usable; with them only nights, weekends and the last hours before the reset
- * count, so a start that would fall on a working day is moved back to the previous night.
+ * The waves that run from `from` on: each one starts at the first working moment after the previous
+ * rolling window has reset, works during the working hours inside its own window and burns what that
+ * work allows (`pctPerWorkHour`), never more than the window holds (`pctPerWindow`). A window that
+ * is already in progress at `from` only has what is left of it.
  */
-export function latestStartForLead(
-  deadline: Date,
-  leadMs: number,
-  quietHours: QuietHoursOptions | undefined,
-  earliest: Date,
-  /** When the quota expires, if work has to end before that (default: the deadline itself) */
-  expiry: Date = deadline
-): Date {
-  if (!quietHours || !quietHours.enabled) {
-    return new Date(deadline.getTime() - leadMs);
-  }
-  const stepMs = 15 * 60_000;
-  const floor = Math.min(earliest.getTime(), deadline.getTime() - leadMs);
-  let usable = 0;
-  let t = deadline.getTime();
-  while (usable < leadMs && t > floor) {
-    t -= stepMs;
-    const hoursUntilExpiry = (expiry.getTime() - t) / 3600_000;
-    if (isInsideQuietHours(new Date(t), quietHours, hoursUntilExpiry)) {
-      usable += stepMs;
-    }
-  }
-  return new Date(t);
-}
-
-/**
- * The waves that can still run from `now` on: the first in what is left of the rolling window in
- * progress (or once it unlocks), then one per window, as long as they start before the hard stop.
- * With quiet hours a wave that would start on a working day moves to the following night.
- */
-export function projectFeasibleWaves(params: {
-  now: Date;
-  resetAt: Date;
-  hardStopAt: Date;
-  remainingPct: number;
-  pctPerWindow: number;
+function simulateWaves(params: {
+  from: number;
+  hardStop: number;
+  intervals: Interval[];
   windowMs: number;
-  subUsedPct: number;
-  subResetAt: Date | null;
-  subStopPct: number;
-  quietHours?: QuietHoursOptions;
-}): WaveTimelineEntry[] {
-  const { now, resetAt, hardStopAt, quietHours } = params;
-  const stepMs = 15 * 60_000;
-  const allowed = (t: number): boolean =>
-    !quietHours || !quietHours.enabled || isInsideQuietHours(new Date(t), quietHours, (resetAt.getTime() - t) / 3600_000);
-  const nextAllowed = (from: number): number | null => {
-    if (from >= hardStopAt.getTime()) return null;
-    if (allowed(from)) return from;
-    for (let t = from + stepMs; t < hardStopAt.getTime(); t += stepMs) {
-      if (!allowed(t)) continue;
-      // Found in coarse steps: move back to the minute the quiet time begins
-      while (allowed(t - 60_000)) t -= 60_000;
-      return t;
+  pctPerWindow: number;
+  pctPerWorkHour: number;
+  windowInProgress: { endsAt: number; usedShare: number } | null;
+  /** Share of a window from which no new work starts */
+  stopShare?: number;
+  /** Stop planning once this much is planned */
+  burnLimit: number;
+}): WaveSimulation {
+  const { hardStop, intervals, windowMs, pctPerWindow, pctPerWorkHour, windowInProgress, burnLimit } = params;
+  const waves: WaveTimelineEntry[] = [];
+  let capacityPct = 0;
+  let plannedPct = 0;
+  let start = nextWorkStart(intervals, params.from);
+
+  while (start !== null && start < hardStop && plannedPct < burnLimit - 0.05 && waves.length < 200) {
+    // The reading belongs to a window that has started by then (it cannot last longer than a window)
+    const inProgress =
+      waves.length === 0 && windowInProgress !== null && start < windowInProgress.endsAt && start >= windowInProgress.endsAt - windowMs;
+    const windowEnd = inProgress ? windowInProgress.endsAt : start + windowMs;
+    const spent = inProgress && windowInProgress.usedShare >= (params.stopShare ?? 1);
+    const share = inProgress && !spent ? Math.max(0, 1 - windowInProgress.usedShare) : spent ? 0 : 1;
+    const workMs = workTimeBetween(intervals, start, Math.min(windowEnd, hardStop));
+    const canBurn = Math.min(pctPerWindow * share, (pctPerWorkHour * workMs) / HOUR_MS);
+
+    if (canBurn >= 0.05) {
+      const burn = Math.min(canBurn, burnLimit - plannedPct);
+      // A wave that only has to burn part of what it could ends earlier
+      const busyMs = canBurn > 0 ? workMs * (burn / canBurn) : 0;
+      const endAt = addWorkTime(intervals, start, busyMs) ?? Math.min(windowEnd, hardStop);
+      const startAt = new Date(start);
+      const rounded = Number(burn.toFixed(1));
+      waves.push({
+        waveIndex: waves.length + 1,
+        plannedStartAt: startAt,
+        endAt: new Date(endAt),
+        workHours: Number((busyMs / HOUR_MS).toFixed(1)),
+        estimatedBurnPct: rounded,
+        description: `Wave ${waves.length + 1}: ${formatWhen(startAt)} → ${formatWhen(new Date(endAt))} (burn ~${rounded}%)`
+      });
+      capacityPct += canBurn;
+      plannedPct += burn;
     }
-    return null;
-  };
-
-  const saturated = params.subUsedPct >= params.subStopPct;
-  const unlockAt = params.subResetAt ? params.subResetAt.getTime() + 2 * 60_000 : now.getTime() + 30 * 60_000;
-  let start = nextAllowed(saturated ? unlockAt : now.getTime());
-  let left = params.remainingPct;
-  const entries: WaveTimelineEntry[] = [];
-
-  while (start !== null && left > 0.05 && entries.length < 100) {
-    // Only the first wave can fall into a window that somebody already used
-    const inProgress = entries.length === 0 && !saturated && params.subResetAt !== null && start < params.subResetAt.getTime();
-    const share = inProgress ? Math.max(0, 1 - params.subUsedPct / 100) : 1;
-    const burn = Number(Math.min(left, params.pctPerWindow * share).toFixed(1));
-    const startAt = new Date(start);
-    entries.push({
-      waveIndex: entries.length + 1,
-      plannedStartAt: startAt,
-      estimatedBurnPct: burn,
-      description: `Wave ${entries.length + 1}: start ${formatWhen(startAt)} (burn ~${burn}%)`,
-      ...(entries.length === 0 && start <= now.getTime() ? { due: true } : {})
-    });
-    left -= burn;
-    const windowEnd = inProgress ? params.subResetAt!.getTime() : start + params.windowMs;
-    start = nextAllowed(windowEnd + 2 * 60_000);
+    start = nextWorkStart(intervals, windowEnd + WINDOW_RESET_GRACE_MS);
   }
-  return entries;
+  return { waves, capacityPct, plannedPct };
 }
 
-/** Pools of a cascade topology, also for topologies assembled by hand without `pools`. */
+/**
+ * The latest moment from which the waves can still burn `targetPct` before the hard stop, or null
+ * when even starting at `earliest` they cannot. A first guess from the working time needed, then
+ * moved earlier while rolling windows cut by the hours left to the user make it fall short.
+ */
+function latestPlannedStart(params: {
+  earliest: number;
+  targetPct: number;
+  simulate: (from: number) => WaveSimulation;
+  intervals: Interval[];
+  hardStop: number;
+  pctPerWorkHour: number;
+  bufferMs: number;
+}): number | null {
+  const { earliest, targetPct, simulate, intervals, hardStop } = params;
+  const leadMs = (targetPct / params.pctPerWorkHour) * HOUR_MS + params.bufferMs;
+  let start = latestStartWithWork(intervals, hardStop, leadMs);
+  if (start === null || start <= earliest) return simulate(earliest).capacityPct >= targetPct ? earliest : null;
+  for (let guard = 0; guard < 2000; guard++) {
+    if (simulate(start).capacityPct >= targetPct) return start;
+    const previous = previousWorkMoment(intervals, start, 15 * MINUTE_MS);
+    if (previous === null || previous <= earliest) break;
+    start = previous;
+  }
+  return simulate(earliest).capacityPct >= targetPct ? earliest : null;
+}
+
 function cascadePools(topology: QuotaTopology): QuotaPool[] {
   if (topology.pools && topology.pools.length > 0) return topology.pools;
   const primaries = topology.modelBuckets.filter((b) => b.role === "primary");
@@ -194,7 +227,7 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
   const bufferMins = input.config.waveBufferMinutes ?? 15;
   const hardStopMins = input.config.hardStopBeforeResetMinutes ?? 20;
   const subStopPct = input.config.subWindowStopPct ?? 95;
-  const quietHours = resolveQuietHours(input.config);
+  const marginWindows = input.config.marginWindows ?? 1;
   const bufferMs = bufferMins * 60_000;
 
   // 1. Unknown topology check (Level 5 fail-closed)
@@ -235,7 +268,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
           modelBuckets: [],
           buckets: topology.buckets
         },
-        calibration,
+        // Each model pool has its own quota: its own measured rates when there are any
+        calibration: calibration.pools?.[pool.model ?? ""] ?? calibration,
         config: input.config,
         now
       })
@@ -300,65 +334,72 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       };
     }
 
-    const cSub = Math.max(1, calibration.primaryPctPerSubWindow);
+    const pctPerWindow = Math.max(1, calibration.primaryPctPerSubWindow);
     const wSubHours = sub.durationHours;
-    const waveMs = wSubHours * 3600_000;
-    const wavesNeeded = Math.ceil(remainingPct / cSub);
-    const cycleStart = new Date(primaryResetAt.getTime() - Math.max(primary.durationHours, wSubHours) * 3600_000);
-    const startForWavesLeft = (wavesLeft: number): Date =>
-      latestStartForLead(primaryResetAt, wavesLeft * waveMs + bufferMs, quietHours, cycleStart);
-    const plannedStartAt = startForWavesLeft(wavesNeeded);
+    const windowMs = wSubHours * HOUR_MS;
+    // Never faster than the windows allow; an agent measured slower needs more hours of work
+    const capPerHour = pctPerWindow / wSubHours;
+    const pctPerWorkHour = Math.max(0.1, Math.min(capPerHour, calibration.primaryPctPerHour ?? capPerHour));
+    const intervals = workIntervalsFor(input.config, now, hardStopAt, primaryResetAt);
 
-    // Not yet time: show the schedule that uses the whole quota
-    if (now.getTime() < plannedStartAt.getTime()) {
-      const timeline: WaveTimelineEntry[] = [];
-      for (let i = 1; i <= wavesNeeded; i++) {
-        const waveStart = i === 1 ? plannedStartAt : startForWavesLeft(wavesNeeded - i + 1);
-        const estBurn = Math.min(cSub, Number((remainingPct - (i - 1) * cSub).toFixed(1)));
-        timeline.push({
-          waveIndex: i,
-          plannedStartAt: waveStart,
-          estimatedBurnPct: estBurn,
-          description: `Wave ${i}: start ${formatWhen(waveStart)} (burn ~${estBurn}%)`
-        });
-      }
+    // A reading whose window reset has already passed is stale: that window is fresh again.
+    const subStale = sub.resetAt !== null && Date.parse(sub.resetAt) <= now.getTime();
+    const subUsedPct = subStale ? 0 : sub.usedPct;
+    const subReset = sub.resetAt !== null && !subStale ? new Date(sub.resetAt) : null;
+    const simulate = (from: number, burnLimit = Number.POSITIVE_INFINITY): WaveSimulation =>
+      simulateWaves({
+        from,
+        hardStop: hardStopAt.getTime(),
+        intervals,
+        windowMs,
+        pctPerWindow,
+        pctPerWorkHour,
+        windowInProgress: subReset ? { endsAt: subReset.getTime(), usedShare: subUsedPct / 100 } : null,
+        stopShare: subStopPct / 100,
+        burnLimit
+      });
+
+    // As late as possible, so the quota stays available to the user, but with margin windows to spare
+    const plannedStart =
+      latestPlannedStart({
+        earliest: now.getTime(),
+        targetPct: remainingPct + marginWindows * pctPerWindow,
+        simulate,
+        intervals,
+        hardStop: hardStopAt.getTime(),
+        pctPerWorkHour,
+        bufferMs
+      }) ?? now.getTime();
+    const plannedStartAt = new Date(plannedStart);
+    const marginNote = marginWindows > 0 ? `, ${marginWindows} window${marginWindows === 1 ? "" : "s"} of margin` : "";
+
+    // Not yet time: the waves that will use the whole quota
+    if (now.getTime() < plannedStart) {
+      const { waves } = simulate(plannedStart, remainingPct);
       return {
         action: "WAIT_UNTIL_START",
-        wavesNeeded,
+        wavesNeeded: waves.length,
         remainingPct,
         plannedStartAt,
         hardStopAt,
         nextWakeAt: plannedStartAt,
         waveIndex: 1,
-        timeline,
-        summary: `Waiting for wave start at ${formatWhen(plannedStartAt)} (${wavesNeeded} waves planned).`,
-        expectedUnusedPct: 0
+        timeline: waves,
+        summary: `Waiting for wave start at ${formatWhen(plannedStartAt)} (${waves.length} waves planned${marginNote}).`,
+        expectedUnusedPct: 0,
+        pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
       };
     }
 
-    // Time to work: what can still be done before the reset.
-    // A reading whose window reset has already passed is stale: that window is fresh again.
-    const subStale = sub.resetAt !== null && Date.parse(sub.resetAt) <= now.getTime();
-    const subUsedPct = subStale ? 0 : sub.usedPct;
-    const subReset = sub.resetAt !== null && !subStale ? new Date(sub.resetAt) : null;
-    const timeline = projectFeasibleWaves({
-      now,
-      resetAt: primaryResetAt,
-      hardStopAt,
-      remainingPct,
-      pctPerWindow: cSub,
-      windowMs: waveMs,
-      subUsedPct,
-      subResetAt: subReset,
-      subStopPct,
-      quietHours
-    });
-    const expectedBurnPct = timeline.reduce((sum, wave) => sum + wave.estimatedBurnPct, 0);
-    const expectedUnusedPct = Math.max(0, Number((remainingPct - expectedBurnPct).toFixed(1)));
+    // Time to work: what can still be done before the reset
+    const { waves: timeline, plannedPct } = simulate(now.getTime(), remainingPct);
+    if (timeline[0] && timeline[0].plannedStartAt.getTime() <= now.getTime()) timeline[0].due = true;
+    const wavesNeeded = timeline.length;
+    const expectedUnusedPct = Math.max(0, Number((remainingPct - plannedPct).toFixed(1)));
     const outlook =
       expectedUnusedPct >= 1
-        ? `Behind schedule: ${timeline.length} of the ${wavesNeeded} waves needed still fit before the reset, about ${expectedUnusedPct}% will expire unused.`
-        : `${timeline.length} wave${timeline.length === 1 ? "" : "s"} to use the ${remainingPct.toFixed(1)}% that is left.`;
+        ? `Behind schedule: the ${wavesNeeded} wave${wavesNeeded === 1 ? "" : "s"} that still fit before the reset use about ${plannedPct.toFixed(1)}%, about ${expectedUnusedPct}% will expire unused.`
+        : `${wavesNeeded} wave${wavesNeeded === 1 ? "" : "s"} to use the ${remainingPct.toFixed(1)}% that is left.`;
 
     // The rolling sub-window is (almost) spent: nothing useful can start until it resets
     if (subUsedPct >= subStopPct) {
@@ -377,7 +418,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
             waveIndex: 1,
             timeline: [],
             summary: `Sub-window unlocks after hard stop. Cycle marked complete.`,
-            expectedUnusedPct: Number(remainingPct.toFixed(1))
+            expectedUnusedPct: Number(remainingPct.toFixed(1)),
+            pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
           };
         }
 
@@ -391,7 +433,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
           waveIndex: 1,
           timeline,
           summary: `Sub-window (${wSubHours}h) saturated (${sub.usedPct.toFixed(0)}%). Waiting unlock at ${formatWhen(subReset)}. ${outlook}`,
-          expectedUnusedPct
+          expectedUnusedPct,
+          pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
         };
       }
 
@@ -408,7 +451,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
           waveIndex: 1,
           timeline,
           summary: `Sub-window (${wSubHours}h) saturated (${sub.usedPct.toFixed(0)}%) with unknown unlock time. Checking again in 30m.`,
-          expectedUnusedPct
+          expectedUnusedPct,
+          pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
         };
       }
     }
@@ -423,7 +467,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       waveIndex: 1,
       timeline,
       summary: `Time to work. ${outlook}`,
-      expectedUnusedPct
+      expectedUnusedPct,
+      pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
     };
   }
 
@@ -463,24 +508,33 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     }
 
     const vPerHour = Math.max(0.1, calibration.primaryPctPerHour ?? (primary.durationHours <= 24 ? 15 : 4));
-    const tNeedMs = (remainingPct / vPerHour) * 3600_000 + bufferMs;
-    const cycleStart = new Date(primaryResetAt.getTime() - primary.durationHours * 3600_000);
+    const intervals = workIntervalsFor(input.config, now, hardStopAt, primaryResetAt);
+    // The margin is counted in windows of the configured length, as for windowed quotas
+    const marginMs = marginWindows * (input.config.windowHours ?? 5) * HOUR_MS;
+    const tNeedMs = (remainingPct / vPerHour) * HOUR_MS + marginMs + bufferMs;
     // The session has to be over at the hard stop, not at the reset
-    const plannedStartAt = latestStartForLead(hardStopAt, tNeedMs, quietHours, cycleStart, primaryResetAt);
+    const latest = latestStartWithWork(intervals, hardStopAt.getTime(), tNeedMs);
+    const plannedStartAt = new Date(latest ?? now.getTime());
 
     const due = now.getTime() >= plannedStartAt.getTime();
-    const sessionStart = due ? now : plannedStartAt;
-    // Started late, the session cannot burn more than the time before the hard stop allows
-    const hoursAvailable = Math.max(0, (hardStopAt.getTime() - sessionStart.getTime()) / 3600_000);
-    const expectedBurnPct = Number(Math.min(remainingPct, vPerHour * hoursAvailable).toFixed(1));
+    // Due outside the working hours, the session starts with the next of them
+    const sessionStartMs = due ? (nextWorkStart(intervals, now.getTime()) ?? now.getTime()) : plannedStartAt.getTime();
+    const sessionStart = new Date(sessionStartMs);
+    // Started late, the session cannot burn more than the working time before the hard stop allows
+    const availableMs = workTimeBetween(intervals, sessionStartMs, hardStopAt.getTime());
+    const expectedBurnPct = Number(Math.min(remainingPct, (vPerHour * availableMs) / HOUR_MS).toFixed(1));
     const expectedUnusedPct = Math.max(0, Number((remainingPct - expectedBurnPct).toFixed(1)));
+    const busyMs = Math.min(availableMs, (remainingPct / vPerHour) * HOUR_MS);
+    const sessionEnd = new Date(addWorkTime(intervals, sessionStartMs, busyMs) ?? hardStopAt.getTime());
     const timeline: WaveTimelineEntry[] = [
       {
         waveIndex: 1,
         plannedStartAt: sessionStart,
+        endAt: sessionEnd,
+        workHours: Number((busyMs / HOUR_MS).toFixed(1)),
         estimatedBurnPct: expectedBurnPct,
-        description: `Continuous session: start ${formatWhen(sessionStart)} (est. burn ~${expectedBurnPct}%)`,
-        ...(due ? { due: true } : {})
+        description: `Continuous session: ${formatWhen(sessionStart)} → ${formatWhen(sessionEnd)} (est. burn ~${expectedBurnPct}%)`,
+        ...(sessionStartMs <= now.getTime() ? { due: true } : {})
       }
     ];
 
@@ -556,17 +610,10 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       };
     }
 
-    const rollingQuiet: QuietHoursOptions = quietHours ?? {
-      enabled: true,
-      start: "01:00",
-      end: "07:00",
-      allowDaytimeIfExpiringWithinHours: 6,
-      timezone: input.config.timezone ?? "local"
-    };
+    const intervals = workIntervalsFor(input.config, now, new Date(now.getTime() + 8 * 24 * HOUR_MS), null);
+    const nextStart = nextWorkStart(intervals, now.getTime());
 
-    const inQuietHours = isInsideQuietHours(now, rollingQuiet);
-
-    if (inQuietHours) {
+    if (nextStart !== null && nextStart <= now.getTime()) {
       return {
         action: "START_WAVE_NOW",
         wavesNeeded: 1,
@@ -576,30 +623,21 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
         nextWakeAt: null,
         waveIndex: 1,
         timeline: [],
-        summary: `Rolling-only night slot active. Executing wave.`
+        summary: `Working hours: executing a wave on the rolling quota.`
       };
     }
 
-    const [startHStr, startMStr] = rollingQuiet.start.split(":");
-    const startH = parseInt(startHStr ?? "22", 10);
-    const startM = parseInt(startMStr ?? "0", 10);
-    const tz = rollingQuiet.timezone ?? "local";
-    const nowParts = getZonedDateParts(now, tz);
-    let nextQuietStart = zonedWallTimeToUtc(nowParts.year, nowParts.month, nowParts.day, startH, startM, tz);
-    if (nextQuietStart.getTime() <= now.getTime()) {
-      nextQuietStart = zonedWallTimeToUtc(nowParts.year, nowParts.month, nowParts.day + 1, startH, startM, tz);
-    }
-
+    const nextWorkAt = new Date(nextStart ?? now.getTime() + 24 * HOUR_MS);
     return {
       action: "WAIT_UNTIL_START",
       wavesNeeded: 1,
       remainingPct,
-      plannedStartAt: nextQuietStart,
+      plannedStartAt: nextWorkAt,
       hardStopAt: rollingHardStop,
-      nextWakeAt: nextQuietStart,
+      nextWakeAt: nextWorkAt,
       waveIndex: 1,
       timeline: [],
-      summary: "Outside quiet hours slot for rolling-only quota. Standing by."
+      summary: "Outside the working hours: standing by for the rolling quota."
     };
   }
 
@@ -660,6 +698,7 @@ export function computeWavePlan(input: WavePlannerInput): WavePlan {
       primaryPctPerHour: 4
     },
     config: {
+      ...input.config,
       targetWeeklyBurnPct: targetBurn,
       windowHours,
       waveBufferMinutes: bufferMins,

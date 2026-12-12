@@ -14,9 +14,13 @@ you a branch to review and a report to read. Your checkout is never touched.
 
 1. **A timer wakes `wet` every 15 minutes** (`wet watch`, run by systemd or cron). A tick that has
    nothing to do costs no tokens: reading the quota is free.
-2. **It reads the quota** of the provider you chose and works out how many rolling windows are
-   needed to use what is left (`waves = ceil(remaining % / % burned per window)`), so the last wave
-   ends just before the reset. With quiet hours on, waves are placed at night and on weekends.
+2. **It reads the quota** of the provider you chose and plans the waves that will use what is left,
+   placed only in the **working hours** you chose (by default weekday nights and the weekend) and
+   as late as possible, so the quota stays yours for as long as it can. Each rolling window holds a
+   share of the weekly quota and the agent burns it at a measured speed; the plan simulates those
+   windows cut by your hours, then starts one window early (`margin_windows`) in case you use the
+   quota yourself in the meantime. The plan is worked out again at every tick, so it follows your
+   own usage: a busy week brings the start forward, a quiet one leaves the quota to you longer.
 3. **When it is time, and you are not working, a wave runs:**
    - **Audit (read-only).** The agent examines the repository through one *lens* per pass:
      correctness and security, then tests and maintainability, then product logic, UX and
@@ -49,8 +53,8 @@ that you have not merged yet is built upon rather than redone.
   yourself, nothing runs (*fail-closed*).
 - **Compete with you.** A wave does not start, and a running one stops after the current task,
   while you are using the provider's CLI in a terminal or working in the repository (uncommitted
-  changes saved, or commits/checkouts made, in the last minutes). Outside quiet hours it only works
-  when the quota is about to expire.
+  changes saved, or commits/checkouts made, in the last minutes). Outside the working hours you
+  chose it only works when the quota is about to expire (`anytime_before_reset_hours`, 0 = never).
 - **Run twice.** One provider and one armed repository per machine, one `wet` process at a time.
 - **Apply what cannot be verified.** Suggestions are written to the report and never applied.
 - **Edit what you protected.** Files and folders listed in `project.protected_paths` are named to
@@ -113,17 +117,17 @@ git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 
 | Command | What it does |
 | :--- | :--- |
-| `wet` | First run: guided setup. Afterwards: a menu to arm, run now, see the plan and the report, pause, disarm, change settings |
+| `wet` | First run: guided setup, including the hours wet may work, with a preview of the week and of the plan. Afterwards: a menu to arm, run now, see the plan and the report, pause, disarm, change settings (working hours included) |
 | `wet arm [--force]` | Make the current repository the one to work on. Arming it twice changes nothing; `--force` replaces another repository, or starts this one's cycle over |
 | `wet disarm` | Stop working on the armed repository (a running wave is stopped) |
 | `wet pause` / `wet resume` | Keep the repository armed but start no waves (a running wave ends after its current task) |
-| `wet probe [--json]` | Read the quota and show the plan |
+| `wet probe [--json]` | Read the quota and show the working hours and the plan |
 | `wet status` | Schedule, last known quota and backlog, without calling the provider |
 | `wet report` | Write and print the report of the current cycle |
 | `wet doctor` | Check provider CLI, quota probe, watcher, armed project and quality gates |
 | `wet init [--force]` | Write a `wet.config.yaml` with the quality gates that were detected |
 | `wet audit [--max-tasks N]` | One read-only audit pass: findings go to the backlog, no code is changed |
-| `wet run [--dry-run] [--workers N] [--max-passes N] [--max-budget USD] [--model NAME]` | A session right now, ignoring the schedule and quiet hours |
+| `wet run [--dry-run] [--workers N] [--max-passes N] [--max-budget USD] [--model NAME]` | A session right now, ignoring the schedule and the working hours |
 | `wet watch [--ignore-activity]` | One tick of the background watcher (what the timer runs) |
 | `wet service install\|uninstall\|status` | Manage the background watcher |
 | `wet cleanup` | Remove worktrees and temporary branches left by an interrupted run |
@@ -201,11 +205,12 @@ schedule:
   user_idle_minutes: 15                  # how long you must be away from the provider's CLI
   watcher_interval_minutes: 15
   timezone: local                        # or an IANA name such as Europe/Rome
-  quiet_hours:
-    enabled: true                        # work at night and on weekends only...
-    start: "22:00"
-    end: "08:00"
-    allow_daytime_if_expiring_within_hours: 6   # ...except when the quota is about to expire
+  margin_windows: 1                      # finish this many rolling windows before the reset, in case of surprises
+  work_hours:                            # when wet may work; every other hour is left to you
+    weekdays: ["22:00-08:00"]            # one or more ranges, "00:00-24:00" for all day, [] for never
+    weekend: ["00:00-24:00"]
+    # mon: ["20:00-24:00"]               # a day of its own overrides weekdays/weekend
+    anytime_before_reset_hours: 6        # in the last hours before the reset any hour will do, 0 for never
   # For providers that do not report their quota: your reset, confirmed by you
   fallback_schedule_confirmed: false
   fallback_weekly_reset_day: mon

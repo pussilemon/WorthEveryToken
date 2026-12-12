@@ -9,7 +9,16 @@ import type { WavePlan } from "../src/scheduler/wave-planner.js";
 import type { UsageSnapshot } from "../src/adapters/agent-adapter.js";
 import { ActiveProjectSchema } from "../src/config/schema.js";
 import { getVersion } from "../src/utils/version.js";
-import { formatBucketLine, formatPct, formatStatusLabel, formatTable, formatWhen } from "../src/ui/formatters.js";
+import {
+  formatBucketLine,
+  formatPct,
+  formatPlanPreview,
+  formatStatusLabel,
+  formatTable,
+  formatWhen,
+  formatWorkHoursPreview
+} from "../src/ui/formatters.js";
+import { WorkHoursSchema } from "../src/config/schema.js";
 import fs from "node:fs";
 
 describe("UI Formatters", () => {
@@ -239,5 +248,47 @@ describe("UI Formatters", () => {
     expect(banner).toContain("cooling down after a failed wave");
     expect(banner).toContain("Last error: Audit pass 1 produced no usable backlog");
     expect(formatHeaderBanner({ provider: "claude", model: "opus" })).toContain("No armed project on this machine");
+  });
+
+  it("previews the working hours and what wet would do with them", () => {
+    const strip = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+    const week = strip(formatWorkHoursPreview(WorkHoursSchema.parse({}))).split("\n");
+    expect(week).toHaveLength(10);
+    expect(week[1]).toBe(`Mon  ${"█".repeat(16)}${"·".repeat(28)}${"█".repeat(4)}`);
+    expect(week[8]).toBe("█ wet may work   · left to you");
+    expect(week[9]).toContain("weekdays 22:00-08:00");
+
+    const wave = (index: number, start: string, end: string, burn: number) => ({
+      waveIndex: index,
+      plannedStartAt: new Date(start),
+      endAt: new Date(end),
+      workHours: 5,
+      estimatedBurnPct: burn,
+      description: ""
+    });
+    const base: WavePlan = {
+      action: "WAIT_UNTIL_START",
+      wavesNeeded: 2,
+      remainingPct: 20,
+      plannedStartAt: new Date("2026-12-12T22:00:00Z"),
+      hardStopAt: new Date("2026-12-13T12:00:00Z"),
+      nextWakeAt: new Date("2026-12-12T22:00:00Z"),
+      waveIndex: 1,
+      timeline: [wave(1, "2026-12-12T22:00:00Z", "2026-12-13T03:00:00Z", 10), wave(2, "2026-12-13T03:02:00Z", "2026-12-13T08:02:00Z", 10)],
+      summary: "",
+      expectedUnusedPct: 0
+    };
+    const waiting = strip(formatPlanPreview(base)).split("\n");
+    expect(waiting[0]).toBe(`Until ${formatWhen(base.plannedStartAt)} the quota is all yours.`);
+    expect(waiting).toHaveLength(4);
+    expect(waiting[1]).toContain(" 1. ");
+    expect(waiting[1]).toContain("5h");
+    expect(waiting[3]).toBe(`Done by ${formatWhen(new Date("2026-12-13T08:02:00Z"))}, 4h before the stop.`);
+
+    const late = strip(formatPlanPreview({ ...base, action: "START_WAVE_NOW", expectedUnusedPct: 12.5, timeline: [{ ...base.timeline[0]!, due: true }] }));
+    expect(late).toContain("There is quota to use: the work would start now.");
+    expect(late).toContain("would expire unused: too few working hours left.");
+    expect(formatPlanPreview({ ...base, action: "FAIL_CLOSED_UNKNOWN_RESET" })).toContain("The reset time is unknown");
+    expect(formatPlanPreview({ ...base, action: "QUOTA_ALREADY_BURNED" })).toContain("these hours apply from the next one");
   });
 });

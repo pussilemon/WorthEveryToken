@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { computeWavePlan, computeExecutionPlan } from "../src/scheduler/wave-planner.js";
 import { classifyTopology } from "../src/scheduler/quota-topology.js";
+import { WorkHoursSchema } from "../src/config/schema.js";
 
 describe("WavePlanner", () => {
   const weeklyResetAt = new Date("2026-11-30T08:00:00.000Z"); // Monday 08:00 UTC
 
-  it("calculates exact user scenario: 27% quota left / 9% per wave -> 3 waves starting at Reset - 15h15m", () => {
+  it("calculates exact user scenario: 27% quota left / 9% per wave -> 3 waves ending at the hard stop", () => {
     // 16 hours before reset
     const now = new Date(weeklyResetAt.getTime() - 16 * 3600_000);
 
@@ -20,15 +21,16 @@ describe("WavePlanner", () => {
         targetWeeklyBurnPct: 99,
         windowHours: 5,
         waveBufferMinutes: 15,
-        hardStopBeforeResetMinutes: 10
+        hardStopBeforeResetMinutes: 10,
+        marginWindows: 0
       }
     });
 
     expect(plan.remainingPct).toBe(27);
     expect(plan.wavesNeeded).toBe(3);
 
-    // Lead time: 3 * 5h + 15m = 15h 15m (54,900,000 ms)
-    const expectedPlannedStart = new Date(weeklyResetAt.getTime() - (15 * 3600_000 + 15 * 60_000));
+    // Lead time: 3 * 5h + 15m = 15h 15m, counted back from the hard stop (10 minutes before the reset)
+    const expectedPlannedStart = new Date(weeklyResetAt.getTime() - (15 * 3600_000 + 25 * 60_000));
     expect(plan.plannedStartAt.toISOString()).toBe(expectedPlannedStart.toISOString());
 
     // Since now (Reset - 16h) < plannedStartAt (Reset - 15h15m), action must be WAIT_UNTIL_START
@@ -38,6 +40,19 @@ describe("WavePlanner", () => {
     expect(plan.timeline[0]?.waveIndex).toBe(1);
     expect(plan.timeline[1]?.waveIndex).toBe(2);
     expect(plan.timeline[2]?.waveIndex).toBe(3);
+
+    // One window of margin (the default) asks for 9 points more: 5h earlier, already behind us here
+    const withMargin = computeWavePlan({
+      now,
+      weeklyUsedPct: 72,
+      weeklyResetAt,
+      window5hUsedPct: 20,
+      window5hResetAt: null,
+      weeklyPctPer5hWave: 9,
+      config: { hardStopBeforeResetMinutes: 10 }
+    });
+    expect(withMargin.action).toBe("START_WAVE_NOW");
+    expect(withMargin.wavesNeeded).toBe(3);
   });
 
   it("triggers START_WAVE_NOW when now is between plannedStartAt and hardStopAt", () => {
@@ -155,7 +170,7 @@ describe("WavePlanner", () => {
     expect(satPlan.action).toBe("WAIT_WINDOW_UNLOCK");
     expect(satPlan.nextWakeAt?.toISOString()).toBe("2026-12-07T19:02:00.000Z");
 
-    // 2. Active rolling quota during daytime with quietHours enabled (UTC) -> WAIT_UNTIL_START until 22:00Z
+    // 2. Active rolling quota during the user's hours (UTC) -> WAIT_UNTIL_START until 22:00Z
     const availTopo = classifyTopology([
       {
         id: "rolling_5h",
@@ -175,7 +190,7 @@ describe("WavePlanner", () => {
       config: {
         timezone: "UTC",
         hardStopBeforeResetMinutes: 10,
-        quietHours: { enabled: true, start: "22:00", end: "08:00" }
+        workHours: WorkHoursSchema.parse({ weekdays: ["22:00-08:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: 0 })
       },
       now: daytimeNow
     });
@@ -184,7 +199,7 @@ describe("WavePlanner", () => {
     expect(quietPlan.hardStopAt.toISOString()).toBe("2026-12-07T18:50:00.000Z");
   });
 
-  it("allows daytime execution in TWO_TIER_WINDOW when reset is within allow_daytime_if_expiring_within_hours", () => {
+  it("allows daytime execution in TWO_TIER_WINDOW when reset is within anytime_before_reset_hours", () => {
     const resetSoon = new Date("2026-12-07T17:00:00.000Z"); // 3 hours away
     const now = new Date("2026-12-07T14:00:00.000Z");
     const topo = classifyTopology([
@@ -217,12 +232,7 @@ describe("WavePlanner", () => {
       calibration: { primaryPctPerSubWindow: 15 },
       config: {
         timezone: "UTC",
-        quietHours: {
-          enabled: true,
-          start: "22:00",
-          end: "08:00",
-          allow_daytime_if_expiring_within_hours: 6
-        }
+        workHours: WorkHoursSchema.parse({ weekdays: ["22:00-08:00"], weekend: ["00:00-24:00"], anytime_before_reset_hours: 6 })
       },
       now
     });
