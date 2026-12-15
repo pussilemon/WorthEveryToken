@@ -6,6 +6,7 @@ import { execa } from "execa";
 import {
   hasRecentRepoEdits,
   hasRecentAiLogWrites,
+  findRecentAiLog,
   hasInteractiveCliProcess,
   findProviderProcesses,
   getTtyIdleMs,
@@ -13,6 +14,7 @@ import {
   checkUserActivity
 } from "../src/scheduler/activity-guard.js";
 import { GlobalConfigSchema, type WetGlobalConfig } from "../src/config/schema.js";
+import { ownSessionIds, recordOwnSessions, sessionIdOfFile } from "../src/utils/own-sessions.js";
 
 describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
   let tmpRepo: string;
@@ -219,6 +221,49 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
         spy.mockRestore();
         fs.rmSync(mockHome, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("agy conversations", () => {
+    it("are the user's activity, unless wet started them itself", () => {
+      const mockHome = fs.mkdtempSync(path.join(os.tmpdir(), "wet-agy-home-"));
+      const spy = vi.spyOn(os, "homedir").mockReturnValue(mockHome);
+      try {
+        const conversations = path.join(mockHome, ".gemini", "antigravity-cli", "conversations");
+        fs.mkdirSync(conversations, { recursive: true });
+        // agy 1.5.30 keeps each conversation in a SQLite file named by its id
+        const old = path.join(conversations, "0907686d-8a7f-4161-b068-0e2ef8645eba.db");
+        fs.writeFileSync(old, "");
+        fs.utimesSync(old, new Date(Date.now() - 3 * 24 * 3600_000), new Date(Date.now() - 3 * 24 * 3600_000));
+        expect(hasRecentAiLogWrites(15, "agy")).toBe(false);
+
+        const wets = "a2009627-f6e0-49c7-bdaa-8ed7d42e0f08";
+        fs.writeFileSync(path.join(conversations, `${wets}.db`), "");
+        fs.writeFileSync(path.join(conversations, `${wets}.db-wal`), "");
+        expect(findRecentAiLog(15, "agy")).toContain(wets);
+        // A session of wet's own wave: not a reason to step aside
+        recordOwnSessions([wets]);
+        expect(ownSessionIds().has(wets)).toBe(true);
+        expect(hasRecentAiLogWrites(15, "agy")).toBe(false);
+
+        // The user talks to agy from the phone (no terminal): their conversation changes
+        fs.writeFileSync(path.join(conversations, "c87b2f92-1679-4d2d-8446-ae20246fdc3c.db-wal"), "");
+        expect(findRecentAiLog(15, "agy")).toContain("c87b2f92");
+        expect(sessionIdOfFile("/x/c87b2f92-1679-4d2d-8446-ae20246fdc3c.db-wal")).toBe("c87b2f92-1679-4d2d-8446-ae20246fdc3c");
+      } finally {
+        spy.mockRestore();
+        fs.rmSync(mockHome, { recursive: true, force: true });
+      }
+    });
+
+    it("forgets the sessions of wet after a few days", () => {
+      const now = Date.now();
+      recordOwnSessions(["11111111-aaaa"], now - 4 * 24 * 3600_000);
+      recordOwnSessions(["22222222-bbbb", null, "../bad"], now);
+      const ids = ownSessionIds();
+      expect(ids.has("22222222-bbbb")).toBe(true);
+      expect(ids.has("11111111-aaaa")).toBe(false);
+      expect(ids.has("../bad")).toBe(false);
     });
   });
 

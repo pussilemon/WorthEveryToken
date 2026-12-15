@@ -1,3 +1,4 @@
+import { parseLenientJson } from "../utils/lenient-json.js";
 import {
   TaskDigestSchema,
   type TaskDigest,
@@ -202,7 +203,7 @@ export function parseDigest(output: string): TaskDigest | null {
     const json = extractBalancedJson(output, opening.index + opening[0].length);
     if (!json) continue;
     try {
-      const digest = normalizeDigest(JSON.parse(json));
+      const digest = normalizeDigest(parseLenientJson(json));
       if (digest) return digest;
     } catch {
       // Not JSON: try an earlier block

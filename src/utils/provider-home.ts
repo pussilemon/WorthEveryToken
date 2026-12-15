@@ -54,3 +54,8 @@ export function getClaudeConfigFile(): string {
   }
   return path.join(os.homedir(), ".claude.json");
 }
+
+/** Where agy (Antigravity CLI) keeps its history and conversations. */
+export function getAgyHome(): string {
+  return path.join(os.homedir(), ".gemini", "antigravity-cli");
+}

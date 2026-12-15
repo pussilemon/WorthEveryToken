@@ -1,3 +1,4 @@
+import { parseLenientJson } from "../utils/lenient-json.js";
 import {
   TASK_CATEGORIES,
   TaskSchema,
@@ -175,7 +176,7 @@ export function extractAuditJson(output: string): unknown | null {
   for (const candidate of candidates) {
     const text = candidate.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
     try {
-      const parsed = JSON.parse(text);
+      const parsed = parseLenientJson(text);
       if (parsed && typeof parsed === "object") return parsed;
     } catch {
       // Try the next candidate

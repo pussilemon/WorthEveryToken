@@ -151,6 +151,10 @@ One provider is active per machine (`wet` → Settings, or `provider:` in `~/.we
 | `gemini` (Gemini CLI) | Not reported by the CLI: confirm your reset day and time in Settings |
 | `custom` | The output of your own `usage_cmd` (see below) |
 
+agy names each model together with its reasoning effort (`gemini-4-neon-xhigh`) and rejects an
+`--effort` that does not match: with agy, `reasoning_effort` picks the variant of the model (the
+strongest one up to the effort asked for; Gemini has no `max`, so `max` means `xhigh`).
+
 Whenever the quota cannot be read, `wet` falls back on the last successful reading (up to a day
 old) and then on a reset schedule you confirmed in *Settings → Configure manual weekly reset
 fallback*. Without either it stays fail-closed.

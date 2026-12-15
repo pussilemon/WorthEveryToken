@@ -9,10 +9,13 @@ import {
   normalizeAgyOutput,
   parseAgyEnvelope,
   parseAgyModelsOutput,
+  applyAgyEffort,
   resolveAgyModel,
-  selectTopAgyModel
+  selectTopAgyModel,
+  splitAgyModelId
 } from "../src/adapters/agy-adapter.js";
 import { GlobalConfigSchema } from "../src/config/schema.js";
+import { ownSessionIds } from "../src/utils/own-sessions.js";
 import { DIGEST, DONE, mockCli, removeDir } from "./helpers.js";
 
 // Output of `agy models` (agy 1.5.25)
@@ -73,6 +76,27 @@ describe("agy output parsing", () => {
     // Unknown names are passed through: the CLI reports its own error
     expect(resolveAgyModel(models, "mystery-model")).toBe("mystery-model");
     expect(resolveAgyModel([], "gemini")).toBe("gemini");
+    // agy has no "max" effort for Gemini and rejects --effort next to a model id: the effort picks the variant
+    expect(resolveAgyModel(models, "gemini", "max")).toBe("gemini-4-hydrogen-xhigh");
+    expect(resolveAgyModel(models, "gemini", "high")).toBe("gemini-4-hydrogen-high");
+    expect(resolveAgyModel(models, "auto", "medium")).toBe("gemini-4-hydrogen-medium");
+    expect(resolveAgyModel([], "auto", "max")).toBeNull();
+    // A model named exactly is used as it is
+    expect(resolveAgyModel(models, "gemini-4-hydrogen-low", "max")).toBe("gemini-4-hydrogen-low");
+  });
+
+  it("reads the effort in agy's model names and picks the closest variant", () => {
+    expect(splitAgyModelId("gemini-4-neon-xhigh")).toEqual({ base: "gemini-4-neon", effort: "xhigh" });
+    expect(splitAgyModelId("claude-opus-4-6-thinking")).toEqual({ base: "claude-opus-4-6-thinking", effort: null });
+    const models = ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high", "gemini-4-neon-low", "gemini-4-neon-xhigh"];
+    // Opus stops at high: max and xhigh get the strongest there is
+    expect(applyAgyEffort(models, "claude-opus-5-5-high", "max")).toBe("claude-opus-5-5-high");
+    expect(applyAgyEffort(models, "claude-opus-5-5-high", "low")).toBe("claude-opus-5-5-low");
+    // Nothing at or below "medium" but low... and nothing below "none": the weakest above
+    expect(applyAgyEffort(models, "gemini-4-neon-xhigh", "medium")).toBe("gemini-4-neon-low");
+    expect(applyAgyEffort(models, "gemini-4-neon-xhigh", "none")).toBe("gemini-4-neon-low");
+    expect(applyAgyEffort(models, "gemini-4-neon-xhigh", null)).toBe("gemini-4-neon-xhigh");
+    expect(applyAgyEffort(models, "claude-opus-4-6-thinking", "max")).toBe("claude-opus-4-6-thinking");
   });
 
   it("strips terminal escapes and unwraps the JSON envelope", () => {
@@ -127,11 +151,19 @@ describe("AgyAdapter", () => {
 
     expect(result.status).toBe("DONE");
     expect(result.digest).toBeNull();
+    // Never --effort: agy rejects it next to a model id that does not carry the same effort
     expect(cli.lastCall().argv).toEqual([
-      "-p", "Analyze repo", "--output-format", "json", "--effort", "max", "--mode", "plan",
+      "-p", "Analyze repo", "--output-format", "json", "--mode", "plan",
       "--model", "gemini-4-hydrogen-xhigh", "--print-timeout", "600s"
     ]);
     expect(cli.lastCall().stdin).toBe("");
+  });
+
+  it("remembers the conversations it started, so they are not taken for the user's", async () => {
+    const cli = cliWith({ stdout: JSON.stringify({ conversation_id: "a2009627-f6e0-49c7-bdaa-8ed7d42e0f08", status: "SUCCESS", response: DONE }) });
+    await new AgyAdapter({ binary: cli.bin }).runAudit("Audit", dir);
+    expect(ownSessionIds().has("a2009627-f6e0-49c7-bdaa-8ed7d42e0f08")).toBe(true);
+    expect(parseAgyEnvelope('{"conversation_id":"","status":"ERROR"}')).toEqual({ status: "ERROR", error: null });
   });
 
   it("executes and repairs with edits accepted inside the worktree", async () => {
@@ -142,9 +174,9 @@ describe("AgyAdapter", () => {
     expect(task.status).toBe("DONE");
     expect(task.digest?.files_changed).toEqual(["src/fix.ts"]);
     expect(cli.lastCall().argv).toEqual([
-      "-p", "Fix bug", "--output-format", "json", "--effort", "high", "--mode", "accept-edits", "--dangerously-skip-permissions",
-      // "gemini" is a quota group: the best Gemini model of `agy models` is used
-      "--model", "gemini-4-hydrogen-xhigh", "--print-timeout", "1800s"
+      "-p", "Fix bug", "--output-format", "json", "--mode", "accept-edits", "--dangerously-skip-permissions",
+      // "gemini" is a quota group: the best Gemini model of `agy models`, in the variant of the effort asked for
+      "--model", "gemini-4-hydrogen-high", "--print-timeout", "1800s"
     ]);
     expect(fs.realpathSync(cli.lastCall().cwd)).toBe(fs.realpathSync(dir));
 
@@ -153,9 +185,9 @@ describe("AgyAdapter", () => {
     const argv = cli.lastCall().argv;
     expect(argv).toContain("accept-edits");
     expect(argv).toContain("--dangerously-skip-permissions");
-    // No model requested: the CLI default is used, with maximum effort
+    // No model and no effort requested: the CLI decides
     expect(argv).not.toContain("--model");
-    expect(argv.slice(argv.indexOf("--effort"), argv.indexOf("--effort") + 2)).toEqual(["--effort", "max"]);
+    expect(argv).not.toContain("--effort");
   });
 
   it("keeps the JSON envelope even when the project config asks for another output format", async () => {
@@ -273,6 +305,8 @@ describe("AgyAdapter", () => {
       effort: "max",
       extraFlags: ["--effort", "max"]
     });
+    // The effort chooses the variant of the best model
+    expect(adapter.getTopModelProfile(GlobalConfigSchema.parse({ provider: "agy", reasoning_effort: "medium" })).model).toBe("gemini-4-hydrogen-medium");
     expect(adapter.getTopModelProfile(GlobalConfigSchema.parse({ provider: "agy", model_override: "claude-sonnet-4-6", reasoning_effort: "high" }))).toEqual({
       model: "claude-sonnet-4-6",
       effort: "high",

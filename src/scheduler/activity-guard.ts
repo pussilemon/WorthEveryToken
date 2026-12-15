@@ -5,7 +5,8 @@ import { execa } from "execa";
 import type { ProviderId, WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
 import { isWorkTime } from "./work-hours.js";
-import { getProviderHome } from "../utils/provider-home.js";
+import { getAgyHome, getProviderHome } from "../utils/provider-home.js";
+import { ownSessionIds, sessionIdOfFile } from "../utils/own-sessions.js";
 
 export interface ActivityCheckResult {
   active: boolean;
@@ -166,7 +167,13 @@ function ago(ms: number): string {
 }
 
 /** The first file with one of `extensions` under `dir` changed after `thresholdMs`, or null. */
-function findRecentFileInDir(dir: string, thresholdMs: number, extensions: string[], excludeWet = true): string | null {
+function findRecentFileInDir(
+  dir: string,
+  thresholdMs: number,
+  extensions: string[],
+  excludeWet = true,
+  skip?: (file: string) => boolean
+): string | null {
   if (!fs.existsSync(dir)) return null;
   if (excludeWet && EXCLUDED_WORKTREE_PATTERN.test(dir)) return null;
 
@@ -178,9 +185,9 @@ function findRecentFileInDir(dir: string, thresholdMs: number, extensions: strin
     }
 
     if (entry.isDirectory()) {
-      const found = findRecentFileInDir(fullPath, thresholdMs, extensions, excludeWet);
+      const found = findRecentFileInDir(fullPath, thresholdMs, extensions, excludeWet, skip);
       if (found) return found;
-    } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
+    } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext)) && !skip?.(fullPath)) {
       const stats = fs.statSync(fullPath);
       if (stats.mtimeMs > thresholdMs) {
         return fullPath;
@@ -202,14 +209,21 @@ export function findRecentAiLog(userIdleMinutes = 15, provider?: ProviderId): st
       if (found) return found;
     }
 
-    // 2. Agy CLI logs & conversations
+    // 2. Agy CLI logs & conversations (SQLite files since agy 1.5.30; the ones wet started are not the user's)
     if (provider === "agy") {
-      const agyDir = path.join(home, ".gemini", "antigravity-cli");
+      const agyDir = getAgyHome();
       const historyFile = path.join(agyDir, "history.jsonl");
       if (fs.existsSync(historyFile) && fs.statSync(historyFile).mtimeMs > thresholdMs) {
         return historyFile;
       }
-      const found = findRecentFileInDir(path.join(agyDir, "conversations"), thresholdMs, [".pb", ".json", ".jsonl"]);
+      const own = ownSessionIds();
+      const found = findRecentFileInDir(
+        path.join(agyDir, "conversations"),
+        thresholdMs,
+        [".db", ".db-wal", ".pb", ".json", ".jsonl"],
+        true,
+        (file) => own.has(sessionIdOfFile(file))
+      );
       if (found) return found;
     }
 

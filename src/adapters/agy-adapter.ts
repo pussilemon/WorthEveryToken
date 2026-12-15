@@ -16,6 +16,9 @@ import { buildSnapshot, parseAgyUsageJson } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
 import { logger } from "../utils/logger.js";
 import { loadNodePty } from "../utils/pty.js";
+import { recordOwnSessions, sessionsCreatedSince } from "../utils/own-sessions.js";
+import { getAgyHome } from "../utils/provider-home.js";
+import path from "node:path";
 
 export interface AgyAdapterConfig {
   binary?: string;
@@ -24,20 +27,53 @@ export interface AgyAdapterConfig {
   wallClockTimeoutSec?: number;
 }
 
+const AGY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
+
+/** "gemini-4-neon-xhigh" → { base: "gemini-4-neon", effort: "xhigh" }; effort is null for ids without one. */
+export function splitAgyModelId(id: string): { base: string; effort: string | null } {
+  const match = id.match(/^(.+)-(none|low|medium|high|xhigh|max)$/i);
+  return match ? { base: match[1]!, effort: match[2]!.toLowerCase() } : { base: id, effort: null };
+}
+
+/**
+ * agy names a model together with its reasoning effort ("gemini-4-neon-xhigh") and rejects an
+ * `--effort` that differs from it, or that the model does not have ("max" for Gemini). So the
+ * effort asked for picks the variant of the model: the same one when it exists, otherwise the
+ * strongest one below it, otherwise the weakest one above it.
+ */
+export function applyAgyEffort(models: string[], id: string, effort: string | null | undefined): string {
+  const wanted = effort ? AGY_EFFORTS.indexOf(effort.toLowerCase()) : -1;
+  const { base, effort: own } = splitAgyModelId(id);
+  if (wanted < 0 || own === null) return id;
+  const variants = models
+    .map(splitAgyModelId)
+    .filter((v): v is { base: string; effort: string } => v.base === base && v.effort !== null)
+    .sort((a, b) => AGY_EFFORTS.indexOf(a.effort) - AGY_EFFORTS.indexOf(b.effort));
+  if (variants.length === 0) return id;
+  const atOrBelow = variants.filter((v) => AGY_EFFORTS.indexOf(v.effort) <= wanted);
+  const pick = atOrBelow[atOrBelow.length - 1] ?? variants[0]!;
+  return `${base}-${pick.effort}`;
+}
+
 /**
  * Turns the model asked for into one the CLI knows. Quota groups are named after a model family
- * ("gemini", "claude"): a family is resolved to its best listed model. Returns null when the CLI
- * should use its own default.
+ * ("gemini", "claude"): a family, or "auto", is resolved to its best listed model in the variant
+ * of the effort asked for. A model named exactly is used as it is. Returns null when the CLI should
+ * use its own default (no list of models to choose from).
  */
-export function resolveAgyModel(models: string[], requested?: string | null): string | null {
-  if (!requested || requested === "auto") return null;
+export function resolveAgyModel(models: string[], requested?: string | null, effort?: string | null): string | null {
+  if (!requested || requested === "auto") {
+    const top = selectTopAgyModel(models);
+    return top && effort ? applyAgyEffort(models, top, effort) : null;
+  }
   if (models.length === 0 || models.includes(requested)) return requested;
   const family = models.filter((m) => m.toLowerCase().includes(requested.toLowerCase()));
-  return family.length > 0 ? selectTopAgyModel(family) : requested;
+  if (family.length === 0) return requested;
+  return applyAgyEffort(models, selectTopAgyModel(family)!, effort);
 }
 
 /** Reads the `status` / error fields of the JSON envelope printed by `agy -p --output-format json`. */
-export function parseAgyEnvelope(rawOutput: string): { status: string | null; error: string | null } {
+export function parseAgyEnvelope(rawOutput: string): { status: string | null; error: string | null; conversationId?: string | null } {
   const clean = rawOutput.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
   const start = clean.indexOf("{");
   const end = clean.lastIndexOf("}");
@@ -50,7 +86,8 @@ export function parseAgyEnvelope(rawOutput: string): { status: string | null; er
         const rawError = parsed.error ?? parsed.error_message ?? parsed.message;
         const error =
           typeof rawError === "string" ? rawError : rawError && typeof rawError.message === "string" ? rawError.message : null;
-        return { status, error };
+        const conversationId = typeof parsed.conversation_id === "string" && parsed.conversation_id ? parsed.conversation_id : null;
+        return conversationId ? { status, error, conversationId } : { status, error };
       }
     } catch {
       // Try next candidate
@@ -260,8 +297,9 @@ export class AgyAdapter implements AgentAdapter {
       }
     }
 
-    const model = resolvedModel ?? "auto";
     const effort = config.reasoning_effort ?? "max";
+    // The best model in the variant of the effort asked for (agy names them together)
+    const model = resolvedModel && (!override || override === "auto") ? applyAgyEffort(cachedModels ?? [], resolvedModel, effort) : (resolvedModel ?? "auto");
     return { model, effort, extraFlags: ["--effort", effort] };
   }
 
@@ -341,13 +379,23 @@ export class AgyAdapter implements AgentAdapter {
   }
 
   public buildArgs(prompt: string, options: AgentExecutionOptions, wallClockSec: number): string[] {
-    const args = ["-p", fitPromptToArgv(prompt), "--output-format", "json", ...this.extraArgs, ...(options.extraFlags ?? [])];
-    const model = resolveAgyModel(cachedModels ?? [], options.model);
-    if (model) {
-      args.push("--model", model);
+    // The effort is part of agy's model names: it chooses the model variant and is never passed as
+    // --effort, which agy rejects unless it matches the model exactly
+    const flags = [...this.extraArgs, ...(options.extraFlags ?? [])];
+    let effort: string | null = null;
+    const rest: string[] = [];
+    for (let i = 0; i < flags.length; i++) {
+      if (flags[i] === "--effort") {
+        effort = flags[i + 1] ?? null;
+        i++;
+        continue;
+      }
+      rest.push(flags[i]!);
     }
-    if (!args.includes("--effort")) {
-      args.push("--effort", "max");
+    const args = ["-p", fitPromptToArgv(prompt), "--output-format", "json", ...rest];
+    if (!rest.includes("--model")) {
+      const model = resolveAgyModel(cachedModels ?? [], options.model, effort);
+      if (model) args.push("--model", model);
     }
     if (!args.includes("--print-timeout")) {
       args.push("--print-timeout", `${wallClockSec}s`);
@@ -362,8 +410,9 @@ export class AgyAdapter implements AgentAdapter {
       return buildDeadlineExpiredResult();
     }
     const wallClockSec = Math.max(1, Math.floor(timeoutCheck.timeoutMs / 1000));
-    if (options.model && options.model !== "auto" && !cachedModels) {
-      // Needed to tell a model id from a model family
+    const wantsEffort = [...this.extraArgs, ...(options.extraFlags ?? [])].includes("--effort");
+    if (!cachedModels && ((options.model && options.model !== "auto") || wantsEffort)) {
+      // Needed to tell a model id from a model family, and to pick the variant of the effort
       await discoverAgyModels(this.binary);
     }
     const args = this.buildArgs(prompt, options, wallClockSec);
@@ -372,6 +421,8 @@ export class AgyAdapter implements AgentAdapter {
     const finish = (rawOutput: string, stderr: string, exitCode: number | null | undefined, errMessage?: string) => {
       writeTranscript(options.logFile, `${rawOutput}\n--- stderr ---\n${stderr}`);
       const envelope = parseAgyEnvelope(rawOutput);
+      // agy keeps every conversation in one folder, the user's and wet's alike: remember which are wet's
+      recordOwnSessions([envelope.conversationId, ...sessionsCreatedSince(path.join(getAgyHome(), "conversations"), startTime - 1000)]);
       const envelopeFailed = envelope.status !== null && envelope.status.toUpperCase() !== "SUCCESS";
       const envelopeError = envelopeFailed
         ? `agy reported status ${envelope.status}${envelope.error ? `: ${envelope.error}` : ""}`
