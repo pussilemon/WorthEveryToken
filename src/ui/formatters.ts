@@ -50,6 +50,21 @@ export function formatBucketLine(bucket: QuotaBucket): string {
   return `[${bucket.id}] ${bucket.role === "primary" ? "cycle" : "rolling"} ${window} · ${scope} · used ${formatPct(bucket.usedPct)} · resets ${reset}`;
 }
 
+/**
+ * A warning when every check has stepped aside for the user for an hour or more: a session of the
+ * agent left open by mistake keeps wet from working, and that must not go unnoticed for days.
+ */
+export function formatYieldWarning(project: Pick<ActiveProject, "yieldingSince" | "lastOutcome">, now = new Date()): string | null {
+  if (!project.yieldingSince) return null;
+  const hours = (now.getTime() - Date.parse(project.yieldingSince)) / 3600_000;
+  if (!(hours >= 1)) return null;
+  const why = project.lastOutcome?.replace(/^YIELDED_TO_USER:\s*/, "") ?? "you seem to be active";
+  return [
+    `wet has stepped aside since ${formatWhen(new Date(project.yieldingSince))} (${Math.round(hours)}h): ${why}`,
+    "If that session or terminal was left open by mistake, close it: until then wet does not work."
+  ].join("\n");
+}
+
 export function formatHeaderBanner(options: {
   provider: string;
   model: string;
@@ -95,6 +110,10 @@ export function formatHeaderBanner(options: {
     lines.push(`              ${pc.dim(options.activeProject.repoPath)}`);
     if (options.activeProject.lastRunError) {
       lines.push(`              ${pc.red(`Last error: ${options.activeProject.lastRunError.slice(0, 160)}`)}`);
+    }
+    const yieldWarning = formatYieldWarning(options.activeProject);
+    if (yieldWarning) {
+      for (const text of yieldWarning.split("\n")) lines.push(`              ${pc.yellow(text.slice(0, 200))}`);
     }
   } else {
     lines.push(`  ${pc.bold("Project:")}     ${pc.dim("No armed project on this machine")}`);

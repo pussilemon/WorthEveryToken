@@ -229,6 +229,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
   const subStopPct = input.config.subWindowStopPct ?? 95;
   const marginWindows = input.config.marginWindows ?? 1;
   const bufferMs = bufferMins * 60_000;
+  // Closer than this to the hard stop no task can be started: a wave would only be cut off
+  const reserveMs = (input.config.minTaskReserveMinutes ?? 6) * 60_000;
 
   // 1. Unknown topology check (Level 5 fail-closed)
   if (topology.type === "UNKNOWN") {
@@ -305,8 +307,8 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     const hardStopAt = new Date(primaryResetAt.getTime() - hardStopMins * 60_000);
     const remainingPct = Math.max(0, targetBurn - primary.usedPct);
 
-    // Hard stop check
-    if (now.getTime() >= hardStopAt.getTime()) {
+    // Hard stop check (including the last minutes before it, too short for a task)
+    if (now.getTime() >= hardStopAt.getTime() - reserveMs) {
       return {
         action: "STOP_BEFORE_RESET",
         wavesNeeded: 0,
@@ -466,7 +468,11 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
       nextWakeAt: null,
       waveIndex: 1,
       timeline,
-      summary: `Time to work. ${outlook}`,
+      // Behind the margin but outside the working hours: the first wave waits for them
+      summary:
+        timeline[0] && !timeline[0].due
+          ? `First wave at ${formatWhen(timeline[0].plannedStartAt)}, in the working hours. ${outlook}`
+          : `Time to work. ${outlook}`,
       expectedUnusedPct,
       pctPerWorkHour: Number(pctPerWorkHour.toFixed(2))
     };
@@ -479,7 +485,7 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     const hardStopAt = new Date(primaryResetAt.getTime() - hardStopMins * 60_000);
     const remainingPct = Math.max(0, targetBurn - primary.usedPct);
 
-    if (now.getTime() >= hardStopAt.getTime()) {
+    if (now.getTime() >= hardStopAt.getTime() - reserveMs) {
       return {
         action: "STOP_BEFORE_RESET",
         wavesNeeded: 0,

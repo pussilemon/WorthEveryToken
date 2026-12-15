@@ -247,7 +247,8 @@ export function armProject(
     lastRunError: null,
     breakerTrips: 0,
     lastOutcome: null,
-    lastTickAt: null
+    lastTickAt: null,
+    yieldingSince: null
   };
 
   state.activeProject = newProject;

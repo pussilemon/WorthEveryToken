@@ -10,6 +10,8 @@ import { getProviderHome } from "../utils/provider-home.js";
 export interface ActivityCheckResult {
   active: boolean;
   reason?: string;
+  /** What exactly was found (which process, which file), so a forgotten session can be tracked down */
+  detail?: string;
 }
 
 const EXCLUDED_WORKTREE_PATTERN =
@@ -80,28 +82,53 @@ export function findProviderProcesses(psOutput: string, targetToken: string, sel
 }
 
 /**
- * Milliseconds since the terminal last saw input or output, like the IDLE column of `w`.
- * Returns null when it cannot be measured.
+ * Milliseconds since a program last read keyboard input from the terminal, or null when it cannot
+ * be measured. Only input counts (the access time of the device, like the IDLE column of `w`):
+ * output says nothing about a person, and an agent's interface left open keeps redrawing its
+ * screen for days after anyone last typed in it.
  */
-export function getTtyIdleMs(tty: string, nowMs = Date.now()): number | null {
+export function getTtyIdleMs(tty: string, nowMs = Date.now(), devDir = "/dev"): number | null {
   try {
-    const stat = fs.statSync(path.join("/dev", tty));
-    return Math.max(0, nowMs - Math.max(stat.atimeMs, stat.mtimeMs));
+    const stat = fs.statSync(path.join(devDir, tty));
+    return Math.max(0, nowMs - stat.atimeMs);
   } catch {
     return null;
   }
 }
 
+export interface InteractiveSession {
+  pid: number;
+  tty: string;
+  /** Since the last keyboard input, or null when the terminal cannot be read */
+  idleMs: number | null;
+  line: string;
+}
+
 /**
- * True when the user is working in an interactive session of the provider CLI right now. A session
- * left open in a terminal that nobody touched for `idleMinutes` does not count: otherwise a
- * forgotten terminal would keep wet from ever running.
+ * The first session of the provider CLI that someone typed in during the last `idleMinutes` (or
+ * whose terminal cannot be read: then it is assumed to be in use). A session left open in a
+ * terminal nobody types in does not count, otherwise a forgotten terminal would keep wet from ever
+ * running. Processes without a terminal (IDE or app helpers) are left to the session logs.
  */
-export async function hasInteractiveCliProcess(
+export function pickActiveSession(
+  processes: ProviderProcess[],
+  idleMinutes: number,
+  idleOf: (tty: string) => number | null = (tty) => getTtyIdleMs(tty)
+): InteractiveSession | null {
+  for (const proc of processes) {
+    if (!proc.tty) continue;
+    const idleMs = idleOf(proc.tty);
+    if (idleMs === null || idleMs < idleMinutes * 60_000) return { pid: proc.pid, tty: proc.tty, idleMs, line: proc.line };
+  }
+  return null;
+}
+
+/** The session of the provider CLI the user is working in right now, if any (see pickActiveSession). */
+export async function findInteractiveCliSession(
   provider: ProviderId,
   customBinary?: string,
   idleMinutes = 15
-): Promise<boolean> {
+): Promise<InteractiveSession | null> {
   try {
     const customName = customBinary ? path.basename(customBinary) : null;
     // A custom provider started through a generic interpreter cannot be told apart from any
@@ -112,27 +139,36 @@ export async function hasInteractiveCliProcess(
           ? customName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
           : null
         : provider;
-    if (!targetToken) return false;
+    if (!targetToken) return null;
 
     const { stdout } = await execa("ps", ["-eo", "pid,ppid,tty,comm,args"], { timeout: 3000 });
-    for (const proc of findProviderProcesses(stdout, targetToken, process.pid)) {
-      // No terminal: an IDE or app helper. Whether a human is behind it shows in the session logs.
-      if (!proc.tty) continue;
-      const idleMs = getTtyIdleMs(proc.tty);
-      if (idleMs === null || idleMs < idleMinutes * 60_000) {
-        logger.debug({ line: proc.line, idleMs }, "Detected active interactive AI process");
-        return true;
-      }
-    }
+    const session = pickActiveSession(findProviderProcesses(stdout, targetToken, process.pid), idleMinutes);
+    if (session) logger.debug({ line: session.line, idleMs: session.idleMs }, "Detected active interactive AI process");
+    return session;
   } catch {
     // If ps fails, ignore
+    return null;
   }
-  return false;
 }
 
-function findRecentFileInDir(dir: string, thresholdMs: number, extensions: string[], excludeWet = true): boolean {
-  if (!fs.existsSync(dir)) return false;
-  if (excludeWet && EXCLUDED_WORKTREE_PATTERN.test(dir)) return false;
+export async function hasInteractiveCliProcess(provider: ProviderId, customBinary?: string, idleMinutes = 15): Promise<boolean> {
+  return (await findInteractiveCliSession(provider, customBinary, idleMinutes)) !== null;
+}
+
+/** "4 min ago", "3h ago", "2 days ago": how long since something happened. */
+function ago(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 90) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours}h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+/** The first file with one of `extensions` under `dir` changed after `thresholdMs`, or null. */
+function findRecentFileInDir(dir: string, thresholdMs: number, extensions: string[], excludeWet = true): string | null {
+  if (!fs.existsSync(dir)) return null;
+  if (excludeWet && EXCLUDED_WORKTREE_PATTERN.test(dir)) return null;
 
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
@@ -142,29 +178,28 @@ function findRecentFileInDir(dir: string, thresholdMs: number, extensions: strin
     }
 
     if (entry.isDirectory()) {
-      if (findRecentFileInDir(fullPath, thresholdMs, extensions, excludeWet)) {
-        return true;
-      }
+      const found = findRecentFileInDir(fullPath, thresholdMs, extensions, excludeWet);
+      if (found) return found;
     } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
       const stats = fs.statSync(fullPath);
       if (stats.mtimeMs > thresholdMs) {
-        return true;
+        return fullPath;
       }
     }
   }
-  return false;
+  return null;
 }
 
-export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId): boolean {
+/** A session log of the provider written in the last `userIdleMinutes`, or null. */
+export function findRecentAiLog(userIdleMinutes = 15, provider?: ProviderId): string | null {
   try {
     const thresholdMs = Date.now() - userIdleMinutes * 60_000;
     const home = os.homedir();
 
     // 1. Claude projects JSONL logs (default if provider omitted for backward compatibility)
     if (!provider || provider === "claude") {
-      if (findRecentFileInDir(path.join(getProviderHome("claude"), "projects"), thresholdMs, [".jsonl"])) {
-        return true;
-      }
+      const found = findRecentFileInDir(path.join(getProviderHome("claude"), "projects"), thresholdMs, [".jsonl"]);
+      if (found) return found;
     }
 
     // 2. Agy CLI logs & conversations
@@ -172,31 +207,32 @@ export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId
       const agyDir = path.join(home, ".gemini", "antigravity-cli");
       const historyFile = path.join(agyDir, "history.jsonl");
       if (fs.existsSync(historyFile) && fs.statSync(historyFile).mtimeMs > thresholdMs) {
-        return true;
+        return historyFile;
       }
-      if (findRecentFileInDir(path.join(agyDir, "conversations"), thresholdMs, [".pb", ".json", ".jsonl"])) {
-        return true;
-      }
+      const found = findRecentFileInDir(path.join(agyDir, "conversations"), thresholdMs, [".pb", ".json", ".jsonl"]);
+      if (found) return found;
     }
 
     // 3. Codex CLI session logs
     if (provider === "codex") {
-      if (findRecentFileInDir(path.join(getProviderHome("codex"), "sessions"), thresholdMs, [".jsonl"])) {
-        return true;
-      }
+      const found = findRecentFileInDir(path.join(getProviderHome("codex"), "sessions"), thresholdMs, [".jsonl"]);
+      if (found) return found;
     }
 
     // 4. Gemini CLI temporary session logs
     if (provider === "gemini") {
-      if (findRecentFileInDir(path.join(home, ".gemini", "tmp"), thresholdMs, [".json", ".jsonl"])) {
-        return true;
-      }
+      const found = findRecentFileInDir(path.join(home, ".gemini", "tmp"), thresholdMs, [".json", ".jsonl"]);
+      if (found) return found;
     }
 
-    return false;
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function hasRecentAiLogWrites(userIdleMinutes = 15, provider?: ProviderId): boolean {
+  return findRecentAiLog(userIdleMinutes, provider) !== null;
 }
 
 /**
@@ -282,20 +318,27 @@ export async function checkUserActivity(
   options?: CheckUserActivityOptions
 ): Promise<ActivityCheckResult> {
   // 1. Interactive CLI process check
-  const interactiveCli = await hasInteractiveCliProcess(
-    provider,
-    config.custom_provider?.binary,
-    config.schedule.user_idle_minutes
-  );
-  if (interactiveCli) {
-    return { active: true, reason: "Interactive AI CLI session detected" };
+  const session = await findInteractiveCliSession(provider, config.custom_provider?.binary, config.schedule.user_idle_minutes);
+  if (session) {
+    const typed = session.idleMs === null ? "terminal activity unknown" : `last keyboard input ${ago(session.idleMs)}`;
+    return {
+      active: true,
+      reason: "Interactive AI CLI session detected",
+      detail: `pid ${session.pid} on ${session.tty} (${typed}): ${session.line.split(/\s+/).slice(4).join(" ").slice(0, 120)}`
+    };
   }
 
   // 2. Recent AI log writes (skip if ignoreAiLogs is true)
   if (!options?.ignoreAiLogs) {
-    const recentAiLogs = hasRecentAiLogWrites(config.schedule.user_idle_minutes, provider);
-    if (recentAiLogs) {
-      return { active: true, reason: "Recent human AI usage detected" };
+    const recentLog = findRecentAiLog(config.schedule.user_idle_minutes, provider);
+    if (recentLog) {
+      let changed = "";
+      try {
+        changed = ` (changed ${ago(Date.now() - fs.statSync(recentLog).mtimeMs)})`;
+      } catch {
+        // Gone in the meantime
+      }
+      return { active: true, reason: "Recent human AI usage detected", detail: `${recentLog}${changed}` };
     }
   }
 

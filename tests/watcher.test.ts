@@ -229,6 +229,17 @@ describe("watcher tick", () => {
     expect(minutesFromNow(project().nextWakeAt)).toBeGreaterThan(14);
     expect(minutesFromNow(project().nextWakeAt)).toBeLessThan(16);
     expect(fake().runs).toEqual([]);
+
+    // It keeps count of how long it has been stepping aside, so a forgotten session gets noticed
+    const since = project().yieldingSince!;
+    expect(Math.abs(minutesFromNow(since))).toBeLessThan(1);
+    const later = new Date(Date.now() + 30 * 60_000);
+    expect((await runWatchTick({ now: later })).action).toBe("YIELDED_TO_USER");
+    expect(project().yieldingSince).toBe(since);
+    // Anything else ends the count
+    patchFake({ weeklyResetAtMs: Date.now() + 100 * HOUR });
+    expect((await runWatchTick()).action).toBe("WAIT_UNTIL_START");
+    expect(project().yieldingSince).toBeNull();
   });
 
   it(

@@ -52,9 +52,12 @@ that you have not merged yet is built upon rather than redone.
 - **Guess.** If the reset time cannot be read from the provider and you have not confirmed one
   yourself, nothing runs (*fail-closed*).
 - **Compete with you.** A wave does not start, and a running one stops after the current task,
-  while you are using the provider's CLI in a terminal or working in the repository (uncommitted
-  changes saved, or commits/checkouts made, in the last minutes). Outside the working hours you
-  chose it only works when the quota is about to expire (`anytime_before_reset_hours`, 0 = never).
+  while you are using the provider's CLI in a terminal (you typed in it in the last
+  `user_idle_minutes`; a session left open that nobody types in does not count, however much it
+  redraws its screen) or working in the repository (uncommitted changes saved, or commits/checkouts
+  made, in the last minutes). Outside the working hours you chose it only works when the quota is
+  about to expire (`anytime_before_reset_hours`, 0 = never). When it has stepped aside for an hour
+  or more, `wet status`, `wet doctor` and the menu say so and name the process or file in the way.
 - **Run twice.** One provider and one armed repository per machine, one `wet` process at a time.
 - **Apply what cannot be verified.** Suggestions are written to the report and never applied.
 - **Edit what you protected.** Files and folders listed in `project.protected_paths` are named to
@@ -124,7 +127,7 @@ git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 | `wet probe [--json]` | Read the quota and show the working hours and the plan |
 | `wet status` | Schedule, last known quota and backlog, without calling the provider |
 | `wet report` | Write and print the report of the current cycle |
-| `wet doctor` | Check provider CLI, quota probe, watcher, armed project and quality gates |
+| `wet doctor` | Check provider CLI, quota probe, watcher, armed project, quality gates and whatever would keep a wave from starting now |
 | `wet init [--force]` | Write a `wet.config.yaml` with the quality gates that were detected |
 | `wet audit [--max-tasks N]` | One read-only audit pass: findings go to the backlog, no code is changed |
 | `wet run [--dry-run] [--workers N] [--max-passes N] [--max-budget USD] [--model NAME]` | A session right now, ignoring the schedule and the working hours |
@@ -264,7 +267,8 @@ is installed with the values they have at that moment.
 ## When something is wrong
 
 - `wet doctor` names what is missing.
-- `wet status` shows the last decision of the watcher and the last error.
+- `wet status` shows the last decision of the watcher, the last error and, when wet keeps
+  stepping aside, since when and for what (a session of the agent left open, for instance).
 - `~/.wet/logs/wet.log` and `<repo>/.wet/logs/` have the details.
 - After three waves in a row that produced nothing, `wet` gives up for the cycle instead of burning
   quota on failures; in between it waits longer each time.

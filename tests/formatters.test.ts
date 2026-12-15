@@ -16,7 +16,8 @@ import {
   formatStatusLabel,
   formatTable,
   formatWhen,
-  formatWorkHoursPreview
+  formatWorkHoursPreview,
+  formatYieldWarning
 } from "../src/ui/formatters.js";
 import { WorkHoursSchema } from "../src/config/schema.js";
 import fs from "node:fs";
@@ -290,5 +291,15 @@ describe("UI Formatters", () => {
     expect(late).toContain("would expire unused: too few working hours left.");
     expect(formatPlanPreview({ ...base, action: "FAIL_CLOSED_UNKNOWN_RESET" })).toContain("The reset time is unknown");
     expect(formatPlanPreview({ ...base, action: "QUOTA_ALREADY_BURNED" })).toContain("these hours apply from the next one");
+  });
+
+  it("warns when wet has been stepping aside for hours, and says why", () => {
+    const now = new Date("2026-12-15T09:00:00Z");
+    const lastOutcome = "YIELDED_TO_USER: Interactive AI CLI session detected: pid 20 on pts/7 (last keyboard input 4 days ago): agy";
+    expect(formatYieldWarning({ yieldingSince: null, lastOutcome }, now)).toBeNull();
+    expect(formatYieldWarning({ yieldingSince: "2026-12-15T08:30:00.000Z", lastOutcome }, now)).toBeNull();
+    const warning = formatYieldWarning({ yieldingSince: "2026-12-12T20:00:00.000Z", lastOutcome }, now)!;
+    expect(warning).toContain(`since ${formatWhen(new Date("2026-12-12T20:00:00.000Z"))} (61h): Interactive AI CLI session detected: pid 20 on pts/7`);
+    expect(warning).toContain("left open by mistake, close it");
   });
 });

@@ -74,6 +74,8 @@ describe("execution plan", () => {
     expect(waves(tight)[0]).toEqual(["2026-12-08T22:00:00.000Z", 10, false]);
     // The quota itself still fits
     expect(tight.expectedUnusedPct).toBe(0);
+    // It is not time to work yet, and the summary does not say so
+    expect(tight.summary).toMatch(/^First wave at .+, in the working hours\. 5 waves to use the 40\.0% that is left\.$/);
   });
 
   it("starts once the planned start has passed and shows the waves from now on", () => {
@@ -220,6 +222,9 @@ describe("execution plan", () => {
     expect(late.nextWakeAt).toBeNull();
     const hardStop = plan({ weekly: 59, now: "2026-12-10T11:45:00Z" });
     expect(hardStop.action).toBe("STOP_BEFORE_RESET");
+    // Four minutes before the hard stop (11:40) there is no time for a task: no wave is started
+    expect(plan({ weekly: 59, sub: 0, subReset: null, now: "2026-12-10T11:36:00Z" }).action).toBe("STOP_BEFORE_RESET");
+    expect(plan({ weekly: 59, sub: 0, subReset: null, now: "2026-12-10T11:30:00Z" }).action).toBe("START_WAVE_NOW");
     const burned = plan({ weekly: 98.5, now: "2026-12-09T00:00:00Z" });
     expect(burned.action).toBe("QUOTA_ALREADY_BURNED");
   });

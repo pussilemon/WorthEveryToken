@@ -141,7 +141,9 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
   const repoPath = project.repoPath;
   const update = (fields: Partial<ActiveProject>): ActiveProject | null => updateArmedProject(repoPath, fields);
   const finish = (result: WatchTickResult, fields: Partial<ActiveProject> = {}): WatchTickResult => {
-    update({ ...fields, lastOutcome: `${result.action}: ${result.reason}`.slice(0, 500) });
+    // How long wet has been stepping aside, so that a session left open by mistake gets noticed
+    const yieldingSince = result.action === "YIELDED_TO_USER" ? (project.yieldingSince ?? now.toISOString()) : null;
+    update({ ...fields, yieldingSince, lastOutcome: `${result.action}: ${result.reason}`.slice(0, 500) });
     return result;
   };
 
@@ -290,9 +292,10 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
     if (!options.ignoreActivity) {
       const activity = await checkUserActivity(project.repoPath, globalConfig.provider, globalConfig, hoursUntilReset);
       if (activity.active) {
-        logger.info({ reason: activity.reason }, "User activity detected. Yielding execution quietly.");
+        logger.info({ reason: activity.reason, detail: activity.detail }, "User activity detected. Yielding execution quietly.");
+        const reason = activity.reason ?? "User active";
         return finish(
-          { executed: false, action: "YIELDED_TO_USER", reason: activity.reason ?? "User active" },
+          { executed: false, action: "YIELDED_TO_USER", reason: activity.detail ? `${reason}: ${activity.detail}` : reason },
           {
             status: "yielded_to_user",
             nextWakeAt: new Date(now.getTime() + globalConfig.schedule.watcher_interval_minutes * 60_000).toISOString()
@@ -305,6 +308,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
     const waveStartedMs = Date.now();
     update({
       status: "running_wave",
+      yieldingSince: null,
       lastWaveStartedAt: new Date(waveStartedMs).toISOString(),
       lastWaveWeeklyPctBefore: assessment.cycleUsedPct,
       nextWakeAt: null

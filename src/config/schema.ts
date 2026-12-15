@@ -194,7 +194,9 @@ export const ActiveProjectSchema = z.object({
   // Consecutive waves stopped by the circuit breaker in the current cycle
   breakerTrips: z.number().int().min(0).default(0),
   lastOutcome: z.string().nullable().default(null),
-  lastTickAt: z.string().datetime().nullable().default(null)
+  lastTickAt: z.string().datetime().nullable().default(null),
+  // Since when every check has stepped aside for the user (null when the last one did not)
+  yieldingSince: z.string().datetime().nullable().default(null)
 });
 
 export const LastKnownUsageSchema = z.object({

@@ -29,6 +29,8 @@ import { getAdapter } from "./adapters/registry.js";
 import { loadNodePty } from "./utils/pty.js";
 import { CalibrationEngine } from "./scheduler/calibration-engine.js";
 import { assessSchedule, toLastKnownUsage } from "./scheduler/planning.js";
+import { checkUserActivity } from "./scheduler/activity-guard.js";
+import { describeWorkHours } from "./scheduler/work-hours.js";
 import {
   installBackgroundWatcher,
   uninstallBackgroundWatcher,
@@ -42,7 +44,8 @@ import {
   formatStatusLabel,
   formatBucketLine,
   formatTable,
-  formatWhen
+  formatWhen,
+  formatYieldWarning
 } from "./ui/formatters.js";
 
 const program = new Command();
@@ -495,6 +498,8 @@ if (process.argv.length <= 2) {
         if (project.nextWakeAt) console.log(`  Next Wakeup: ${formatWhen(new Date(project.nextWakeAt))}`);
         if (project.lastTickAt) console.log(`  Last Check: ${formatWhen(new Date(project.lastTickAt))}${project.lastOutcome ? ` → ${project.lastOutcome}` : ""}`);
         if (project.lastRunError) console.log(`  Last Error: ${project.lastRunError}`);
+        const yieldWarning = formatYieldWarning(project);
+        if (yieldWarning) console.log(yieldWarning.split("\n").map((text) => `  ⚠ ${text}`).join("\n"));
       } else {
         console.log("Scheduled Project: None (run 'wet arm' inside a repository)");
       }
@@ -619,9 +624,11 @@ if (process.argv.length <= 2) {
       if (installed.available) ok(`Provider CLI '${globalConfig.provider}' found (${installed.version ?? "unknown version"})`);
       else fail(`Provider CLI '${globalConfig.provider}' is not installed or not in PATH`);
 
+      let hoursUntilReset: number | null = null;
       if (installed.available) {
         const usage = await adapter.probeUsage();
         const assessment = assessSchedule({ globalConfig, machineState: loadMachineState(), usage });
+        if (assessment.cycleResetAt) hoursUntilReset = Math.max(0, (assessment.cycleResetAt.getTime() - Date.now()) / 3600_000);
         if (usage.buckets.length > 0) {
           ok(`Quota probe works (${formatTopologyLabel(assessment.topology.type)})`);
           for (const b of usage.buckets) console.log(`    ${formatBucketLine(b)}`);
@@ -661,6 +668,14 @@ if (process.argv.length <= 2) {
           fail(err.message);
         }
         if (project.lastRunError) warn(`Last error: ${project.lastRunError}`);
+
+        // What would keep a wave from starting right now
+        const activity = await checkUserActivity(project.repoPath, globalConfig.provider, globalConfig, hoursUntilReset);
+        if (!activity.active) ok("Nothing in the way: a wave could start now");
+        else if (activity.reason?.startsWith("Outside the working hours")) ok(`Working hours: ${describeWorkHours(globalConfig.schedule.work_hours)} (now outside them)`);
+        else warn(`wet would step aside now: ${activity.reason}${activity.detail ? `: ${activity.detail}` : ""}`);
+        const yieldWarning = formatYieldWarning(project);
+        if (yieldWarning) warn(yieldWarning.replace("\n", "\n  "));
       }
 
       console.log(failures === 0 ? "\nAll essential checks passed." : `\n${failures} problem(s) need attention.`);

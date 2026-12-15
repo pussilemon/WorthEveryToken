@@ -9,6 +9,7 @@ import {
   hasInteractiveCliProcess,
   findProviderProcesses,
   getTtyIdleMs,
+  pickActiveSession,
   checkUserActivity
 } from "../src/scheduler/activity-guard.js";
 import { GlobalConfigSchema, type WetGlobalConfig } from "../src/config/schema.js";
@@ -312,6 +313,38 @@ describe("UserActivityGuard (Invisible Mode & Auto-Yield)", () => {
       expect(getTtyIdleMs("definitely/not/a/tty")).toBeNull();
       const idle = getTtyIdleMs("null");
       expect(idle === null || idle >= 0).toBe(true);
+    });
+
+    it("counts only keyboard input: an agent's screen that keeps redrawing is not a person", () => {
+      // A session opened days ago and left in a tmux window: nobody typed since, the screen keeps changing
+      const dev = fs.mkdtempSync(path.join(os.tmpdir(), "wet-dev-"));
+      try {
+        fs.mkdirSync(path.join(dev, "pts"));
+        const tty = path.join(dev, "pts", "7");
+        fs.writeFileSync(tty, "");
+        const now = Date.now();
+        fs.utimesSync(tty, new Date(now - 4 * 24 * 3600_000), new Date(now - 5_000));
+        expect(getTtyIdleMs("pts/7", now, dev)).toBeGreaterThan(4 * 24 * 3600_000 - 2_000);
+        // Someone types: the terminal is read from
+        fs.utimesSync(tty, new Date(now - 60_000), new Date(now - 5_000));
+        expect(getTtyIdleMs("pts/7", now, dev)).toBeLessThan(62_000);
+      } finally {
+        fs.rmSync(dev, { recursive: true, force: true });
+      }
+    });
+
+    it("picks the session someone is typing in and ignores forgotten ones", () => {
+      const procs = [
+        { pid: 10, tty: null, line: "10 1 ? agy agy --daemon" },
+        { pid: 20, tty: "pts/7", line: "20 1 pts/7 agy agy --conversation 84dbc716" },
+        { pid: 30, tty: "pts/2", line: "30 1 pts/2 agy agy" }
+      ];
+      const idle: Record<string, number | null> = { "pts/7": 4 * 24 * 3600_000, "pts/2": 2 * 60_000 };
+      expect(pickActiveSession(procs, 15, (tty) => idle[tty] ?? null)).toMatchObject({ pid: 30, tty: "pts/2", idleMs: 120_000 });
+      // Only the forgotten one is left: nothing in the way
+      expect(pickActiveSession(procs.slice(0, 2), 15, (tty) => idle[tty] ?? null)).toBeNull();
+      // A terminal that cannot be read is assumed to be in use
+      expect(pickActiveSession(procs.slice(1, 2), 15, () => null)).toMatchObject({ pid: 20, idleMs: null });
     });
   });
 });
