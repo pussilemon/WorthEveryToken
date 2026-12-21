@@ -399,6 +399,52 @@ describe("wet command line", () => {
   );
 
   it(
+    "quotes one burn rate per model pool when every model group has a quota of its own",
+    async () => {
+      writeGlobalConfig(wetHome, GlobalConfigSchema.parse({ config_version: 3, provider: "agy" }));
+      const reset = new Date(Date.now() + 24 * 3600_000).toISOString();
+      const pool = (id: string, model: string, role: "primary" | "sub_window") => ({
+        id,
+        role,
+        scope: "model",
+        model,
+        windowType: role === "primary" ? "fixed" : "rolling",
+        durationHours: role === "primary" ? 168 : 5,
+        usedPct: 10,
+        resetAt: model === "gemini" ? reset : null,
+        confidence: "high"
+      });
+      fs.writeFileSync(
+        path.join(wetHome, "state.json"),
+        JSON.stringify({
+          lastKnownUsage: {
+            provider: "agy",
+            probedAt: new Date().toISOString(),
+            source: "cli_probe",
+            buckets: [
+              pool("gemini-weekly", "gemini", "primary"),
+              pool("gemini-5h", "gemini", "sub_window"),
+              pool("3p-weekly", "claude", "primary"),
+              pool("3p-5h", "claude", "sub_window")
+            ]
+          }
+        })
+      );
+      // Measured for gemini only, as the planner stores it: the claude pool still runs on the preset
+      fs.writeFileSync(
+        path.join(wetHome, "calibration.json"),
+        JSON.stringify({
+          rates: { "agy/gemini": { weeklyPctPer5hWave: 25.09, source: "observed", samples: 2, lastUpdated: new Date().toISOString() } }
+        })
+      );
+      const out = (await wet(["status"])).stdout;
+      expect(out).toContain("  - gemini: ~25.09% of the cycle per rolling window (measured, 2 sample(s))");
+      expect(out).toContain("  - claude: ~12% of the cycle per rolling window (preset)");
+    },
+    60_000
+  );
+
+  it(
     "checks a setup without spending tokens, and validates its arguments",
     async () => {
       const dryRun = await wet(["run", "--dry-run"]);

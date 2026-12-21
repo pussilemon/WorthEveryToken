@@ -31,6 +31,7 @@ import { CalibrationEngine } from "./scheduler/calibration-engine.js";
 import { assessSchedule, toLastKnownUsage } from "./scheduler/planning.js";
 import { checkUserActivity } from "./scheduler/activity-guard.js";
 import { describeWorkHours } from "./scheduler/work-hours.js";
+import { classifyTopology } from "./scheduler/quota-topology.js";
 import {
   installBackgroundWatcher,
   uninstallBackgroundWatcher,
@@ -521,10 +522,20 @@ if (process.argv.length <= 2) {
       }
       // Same plan the scheduler assumes: the configured tier, else the one the provider reported
       const tier = globalConfig.subscription_tier !== "auto" ? globalConfig.subscription_tier : (last?.plan ?? "auto");
-      const rate = new CalibrationEngine().getRateForProvider(globalConfig.provider, tier);
-      console.log(
-        `Burn rate: ~${rate.rate}% of the cycle per rolling window (${rate.source === "observed" ? `measured, ${rate.samples} sample(s)` : "preset"})`
-      );
+      const engine = new CalibrationEngine();
+      const describeRate = (rate: ReturnType<CalibrationEngine["getRateForProvider"]>): string =>
+        `~${rate.rate}% of the cycle per rolling window (${rate.source === "observed" ? `measured, ${rate.samples} sample(s)` : "preset"})`;
+      // A provider with one quota per model group (agy) measures each group on its own, as the planner does
+      const topology = last && last.buckets.length > 0 ? classifyTopology(last.buckets) : null;
+      const pools = topology?.type === "MULTI_BUCKET_CASCADE" ? (topology.pools ?? []).filter((pool) => pool.model) : [];
+      if (pools.length > 0) {
+        console.log("Burn rate:");
+        for (const pool of pools) {
+          console.log(`  - ${pool.model}: ${describeRate(engine.getRateForProvider(globalConfig.provider, tier, pool.model))}`);
+        }
+      } else {
+        console.log(`Burn rate: ${describeRate(engine.getRateForProvider(globalConfig.provider, tier))}`);
+      }
 
       const root = resolveGitRoot(process.cwd()) ?? project?.repoPath;
       if (!root) return;

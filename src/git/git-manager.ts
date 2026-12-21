@@ -209,7 +209,11 @@ export class GitManager {
   public async removeAuditWorktree(): Promise<void> {
     if (fs.existsSync(this.auditWorktreePath)) {
       try {
-        const { stdout } = await this.execGit(["status", "--porcelain"], this.auditWorktreePath);
+        // wet's own dependency links are not the agent's doing
+        const { stdout } = await this.execGit(
+          ["status", "--porcelain", "--", ".", ...this.excludePathspecs(this.auditWorktreePath)],
+          this.auditWorktreePath
+        );
         if (stdout.trim().length > 0) {
           logger.warn(
             { modifications: stdout.trim() },

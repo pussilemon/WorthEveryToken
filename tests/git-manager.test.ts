@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execa } from "execa";
 import { GitManager } from "../src/git/git-manager.js";
+import { logger } from "../src/utils/logger.js";
 import type { Task } from "../src/config/schema.js";
 
 describe("GitManager Integration", () => {
@@ -188,6 +189,34 @@ describe("GitManager Integration", () => {
 
     await gitManager.removeWorktree("T-010");
     expect(fs.existsSync(path.join(tmpDir, "backend", "node_modules", "dep", "index.js"))).toBe(true);
+  });
+
+  it("does not mistake its own dependency link for a change made by the audit agent", async () => {
+    fs.mkdirSync(path.join(tmpDir, "backend", "node_modules", "dep"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "backend", "package.json"), "{}\n");
+    fs.writeFileSync(path.join(tmpDir, ".gitignore"), "backend/node_modules/\n");
+    await execa("git", ["add", ".gitignore", "backend/package.json"], { cwd: tmpDir });
+    await execa("git", ["commit", "-m", "add backend"], { cwd: tmpDir });
+
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const gitManager = new GitManager({ repoRoot: tmpDir, baseBranch: "main" });
+      await gitManager.initAuditBranch();
+      const auditPath = await gitManager.createAuditWorktree();
+      expect(fs.lstatSync(path.join(auditPath, "backend", "node_modules")).isSymbolicLink()).toBe(true);
+      await gitManager.removeAuditWorktree();
+      expect(warn.mock.calls.some(([, msg]) => String(msg).includes("attempted modifications"))).toBe(false);
+
+      // A real change is still reported
+      const again = await gitManager.createAuditWorktree();
+      fs.writeFileSync(path.join(again, "README.md"), "changed by the agent\n");
+      await gitManager.removeAuditWorktree();
+      const reported = warn.mock.calls.find(([, msg]) => String(msg).includes("attempted modifications"));
+      expect(reported?.[0]).toEqual({ modifications: "M README.md" });
+      expect(fs.existsSync(path.join(tmpDir, "backend", "node_modules", "dep"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("lists both paths of a renamed file as changed", async () => {
