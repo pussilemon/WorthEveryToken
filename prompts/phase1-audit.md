@@ -10,11 +10,15 @@ Look at the whole project through this lens:
 
 {{DEPTH_NOTE}}
 
-## Already found in this cycle (do NOT report these again)
+## Already known (do NOT report these again)
+This list covers every earlier audit of this project. The same problem in other words, or seen from
+another file, is still the same problem. Do not spend time confirming these items: look for what is
+NOT here. When you find something new next to a known item, report only the new part.
+
 {{KNOWN_ITEMS}}
 
 ## What to produce
-Read the code that matters before judging it, then split your findings in two lists.
+Read the code that matters before judging it, then split your findings in these lists.
 
 ### 1. `tasks`: changes an autonomous agent can apply safely tonight
 A finding is a task ONLY if all of these hold:
@@ -34,7 +38,11 @@ logic and behaviour changes, architecture, new features, larger refactors, anyth
 not verifiable by the quality gates. Be concrete: say what is wrong and what you would do.
 These are shown to the developer in a report and are never applied automatically.
 
-No speculative or cosmetic findings in either list. An empty list is a valid answer when you find
+### 3. `resolved`: known suggestions that are no longer needed
+Ids (`S-...`) of suggestions from the list above that the code you read already solves completely.
+Only the ones you came across and are sure about; do not go looking for them.
+
+No speculative or cosmetic findings in any list. An empty list is a valid answer when you find
 nothing worth reporting.
 
 ## Output format
@@ -65,7 +73,8 @@ Return exactly one JSON object inside `<WET_BACKLOG_JSON>` tags:
       "rationale": "What is wrong or missing today and why it matters.",
       "proposal": "What you would change."
     }
-  ]
+  ],
+  "resolved": []
 }
 </WET_BACKLOG_JSON>
 

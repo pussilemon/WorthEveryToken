@@ -7,6 +7,7 @@ import yaml from "yaml";
 import { loadConfig, autoDetectQualityGates, loadBacklog, getWetDir } from "./config/loader.js";
 import { Orchestrator, type WaveRunResult } from "./core/orchestrator.js";
 import { runManualSession } from "./core/manual-run.js";
+import { loadMemory, setSuggestionStatus, updateMemory } from "./core/memory.js";
 import { GitManager } from "./git/git-manager.js";
 import { Reporter } from "./telemetry/reporter.js";
 import { logger, setConsoleLogLevel } from "./utils/logger.js";
@@ -105,6 +106,11 @@ function requireRepoRoot(): string {
   return root;
 }
 
+/** Suggestions of this and earlier cycles that still wait for a decision. */
+function countOpenSuggestions(repoRoot: string): number {
+  return loadMemory(getWetDir(repoRoot)).suggestions.filter((s) => s.status === "open").length;
+}
+
 function printWaveSummary(result: WaveRunResult, repoRoot: string): void {
   const backlog = loadBacklog(path.join(getWetDir(repoRoot), "tasks.json"));
   console.log(`\n=== Session finished: ${result.outcome} ===`);
@@ -112,7 +118,7 @@ function printWaveSummary(result: WaveRunResult, repoRoot: string): void {
   console.log(`Tasks completed:   ${result.tasksCompleted} (${result.tasksCompletedThisWave} in this session)`);
   console.log(`Tasks failed:      ${result.tasksFailed}`);
   if (backlog) {
-    console.log(`Suggestions:       ${backlog.suggestions.length} (for your review, not applied)`);
+    console.log(`Suggestions:       ${countOpenSuggestions(repoRoot)} (for your review, not applied: 'wet suggestions')`);
     console.log(`Audit branch:      ${backlog.audit_branch}`);
   }
   if (result.reportPath) console.log(`Report:            ${result.reportPath}`);
@@ -542,15 +548,17 @@ if (process.argv.length <= 2) {
       const tasksPath = path.join(getWetDir(root), "tasks.json");
       const backlog = loadBacklog(tasksPath);
       console.log(`\n=== Backlog (${root}) ===`);
+      const openSuggestions = countOpenSuggestions(root);
       if (!backlog) {
         console.log(`No backlog at ${tasksPath}. It is created by the first wave (or by 'wet audit' / 'wet run').`);
+        if (openSuggestions > 0) console.log(`Suggestions for your review: ${openSuggestions} ('wet suggestions')`);
         return;
       }
       const count = (status: string): number => backlog.tasks.filter((t) => t.status === status).length;
       console.log(
         `Tasks: ${backlog.tasks.length} total · ${count("completed")} completed · ${count("pending") + count("in_progress")} pending · ${count("failed")} failed · ${count("skipped")} skipped`
       );
-      console.log(`Suggestions for your review: ${backlog.suggestions.length}`);
+      console.log(`Suggestions for your review: ${openSuggestions}${openSuggestions > 0 ? " ('wet suggestions')" : ""}`);
       console.log(`Audit branch: ${backlog.audit_branch} · audit passes: ${backlog.audit_passes}`);
       const report = Reporter.findLatestReport(getWetDir(root));
       if (report) console.log(`Latest report: ${report}`);
@@ -584,6 +592,76 @@ if (process.argv.length <= 2) {
       console.log(`✓ Report generated: ${reportPath}`);
       const content = fs.readFileSync(reportPath, "utf-8");
       console.log("\n" + content);
+    });
+
+  // wet suggestions
+  program
+    .command("suggestions [ids...]")
+    .description("List the improvements waiting for your decision (with ids: their details), or record what you decided")
+    .option("--reject <ids...>", "Never raise these again (for example: --reject S-004 S-010)")
+    .option("--done <ids...>", "Close these: you took care of them")
+    .option("--reopen <ids...>", "Put these back among the open ones")
+    .option("--all", "List the rejected and closed ones too")
+    .action((ids: string[], opts: { reject?: string[]; done?: string[]; reopen?: string[]; all?: boolean }) => {
+      const wetDir = getWetDir(requireRepoRoot());
+      const splitIds = (list: string[] = []): string[] => list.flatMap((id) => id.split(",")).map((id) => id.trim().toUpperCase()).filter(Boolean);
+      const changes = [
+        { ids: splitIds(opts.reject), status: "rejected" as const },
+        { ids: splitIds(opts.done), status: "done" as const },
+        { ids: splitIds(opts.reopen), status: "open" as const }
+      ].filter((c) => c.ids.length > 0);
+      if (changes.length > 0) {
+        const missing = updateMemory(wetDir, (memory) => changes.flatMap((c) => setSuggestionStatus(memory, c.ids, c.status)));
+        for (const c of changes) {
+          const found = c.ids.filter((id) => !missing.includes(id));
+          if (found.length > 0) console.log(`✓ ${c.status}: ${found.join(", ")}`);
+        }
+        if (missing.length > 0) {
+          console.error(`Unknown suggestion: ${missing.join(", ")} (see 'wet suggestions --all')`);
+          process.exitCode = 1;
+        }
+        return;
+      }
+
+      const all = loadMemory(wetDir).suggestions;
+      const wanted = splitIds(ids);
+      if (wanted.length > 0) {
+        for (const id of wanted) {
+          const s = all.find((item) => item.id === id);
+          if (!s) {
+            console.error(`Unknown suggestion: ${id} (see 'wet suggestions --all')`);
+            process.exitCode = 1;
+            continue;
+          }
+          console.log(`\n${s.id} · ${s.title}`);
+          console.log(`  ${s.status} · area ${s.area} · impact ${s.impact} · effort ${s.effort}`);
+          if (s.files.length > 0) console.log(`  Files: ${s.files.join(", ")}`);
+          if (s.rationale) console.log(`  Why: ${s.rationale}`);
+          if (s.proposal) console.log(`  Proposal: ${s.proposal}`);
+          for (const r of s.also_reported) console.log(`  Also reported as: ${r.title}${r.proposal ? `. ${r.proposal}` : ""}`);
+          if (s.related_tasks.length > 0) console.log(`  Already worked on by: ${s.related_tasks.join(", ")} (check what is left of it)`);
+        }
+        return;
+      }
+      const order = { high: 0, medium: 1, low: 2 };
+      const listed = all.filter((s) => opts.all || s.status === "open").sort((a, b) => order[a.impact] - order[b.impact]);
+      if (listed.length === 0) {
+        console.log(all.length > 0 ? "No suggestion is waiting for your decision ('--all' lists the closed ones)." : "No suggestions yet.");
+        return;
+      }
+      console.log(
+        formatTable(
+          listed.map((s) => ({
+            ID: s.id,
+            ...(opts.all ? { Status: s.status } : {}),
+            Impact: s.impact,
+            Effort: s.effort,
+            Title: s.title,
+            "Worked on by": s.related_tasks.join(", ")
+          }))
+        )
+      );
+      console.log("\n'wet suggestions S-001' shows the details · --reject <ids>: never raise them again · --done <ids>: you took care of them");
     });
 
   // wet cleanup

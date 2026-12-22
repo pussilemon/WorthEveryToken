@@ -27,11 +27,11 @@ import {
 import {
   AUDIT_LENSES,
   breakDependencyCycles,
-  describeKnownItems,
   highestItemNumber,
   lensForPass,
   parseAuditOutput
 } from "./audit.js";
+import { KnownFindings, loadMemory, noteRepeated, setSuggestionStatus, tasksLeftBehind, updateMemory } from "./memory.js";
 import { logger } from "../utils/logger.js";
 import { loadGlobalConfig } from "../config/global-store.js";
 import { ensureWetIgnored } from "../utils/git-root.js";
@@ -185,11 +185,13 @@ export class Orchestrator {
   }
 
   private async newBacklog(): Promise<Backlog> {
+    const tasks = tasksLeftBehind(this.wetDir);
+    if (tasks.length > 0) logger.info({ tasks: tasks.length }, "Starting from the tasks the last cycle had no quota left to run");
     return {
       generated_at: new Date().toISOString(),
       base_branch: await this.gitManager.resolveBaseRef(),
       audit_branch: this.gitManager.auditBranch,
-      tasks: [],
+      tasks,
       suggestions: [],
       audit_passes: 0,
       empty_audit_streak: 0,
@@ -208,6 +210,15 @@ export class Orchestrator {
     return backlog;
   }
 
+  /** Saves what this cycle taught. The memory only avoids repetitions: failing to write it never stops the work. */
+  private remember(change: Parameters<typeof updateMemory<void>>[1] = () => {}): void {
+    try {
+      updateMemory(this.wetDir, change);
+    } catch (err) {
+      logger.warn({ err }, "Could not save the memory of this repository");
+    }
+  }
+
   /** wet's working directory inside the repository, kept out of `git status` from the first moment. */
   private prepareWetDir(): void {
     fs.mkdirSync(this.wetDir, { recursive: true });
@@ -224,6 +235,9 @@ export class Orchestrator {
     logger.info({ pass, lens: lens.id, maxTasks: max, provider: this.adapter.provider }, "Starting Phase 1 read-only audit pass");
 
     this.prepareWetDir();
+    // What this and the earlier cycles found: told to the agent, then enforced on its answer
+    const memory = loadMemory(this.wetDir);
+    const known = new KnownFindings(memory, backlog);
     const auditWorktreePath = await this.gitManager.createAuditWorktree();
     let result: ExecutionResult;
 
@@ -238,7 +252,7 @@ export class Orchestrator {
           lens.round > 1
             ? `This lens was already used ${lens.round - 1} time(s) in this cycle. Go deeper: read the modules and code paths that the findings listed below do not touch.`
             : "",
-        KNOWN_ITEMS: describeKnownItems(backlog),
+        KNOWN_ITEMS: known.describe(),
         QUALITY_GATES: this.qualityGatesRunner.getActiveGates().map((g) => g.name).join(", ") || "none (no automated checks)",
         PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths),
         CATEGORIES: TASK_CATEGORIES.join(" | ")
@@ -261,12 +275,12 @@ export class Orchestrator {
 
     // An answer that contains a backlog is a finished audit, whatever the exit status says
     const parsed = parseAuditOutput(result.output, {
-      lastTaskNumber: highestItemNumber(backlog.tasks.map((t) => t.id)),
-      lastSuggestionNumber: highestItemNumber(backlog.suggestions.map((s) => s.id)),
+      lastTaskNumber: Math.max(memory.last_task_number, highestItemNumber(backlog.tasks.map((t) => t.id))),
+      lastSuggestionNumber: Math.max(memory.last_suggestion_number, highestItemNumber(backlog.suggestions.map((s) => s.id))),
       maxTasks: max,
       pass,
       lens: lens.id,
-      knownTitles: new Set([...backlog.tasks, ...backlog.suggestions].map((i) => i.title.toLowerCase()))
+      known
     });
 
     if (!parsed) {
@@ -287,6 +301,12 @@ export class Orchestrator {
     backlog.empty_audit_streak =
       parsed.tasks.length === 0 && parsed.suggestions.length === 0 ? backlog.empty_audit_streak + 1 : 0;
     saveBacklog(this.tasksPath, backlog);
+    const openIds = new Set(memory.suggestions.filter((s) => s.status === "open").map((s) => s.id));
+    const resolved = parsed.resolved.filter((id) => openIds.has(id));
+    this.remember((m) => {
+      for (const item of parsed.repeated) noteRepeated(m, item.id, item);
+      setSuggestionStatus(m, resolved, "done");
+    });
 
     const planSection =
       `## Audit pass ${pass}: ${lens.name}\n\n` +
@@ -302,7 +322,14 @@ export class Orchestrator {
     }
 
     logger.info(
-      { pass, lens: lens.id, tasks: parsed.tasks.length, suggestions: parsed.suggestions.length },
+      {
+        pass,
+        lens: lens.id,
+        tasks: parsed.tasks.length,
+        suggestions: parsed.suggestions.length,
+        repeated: parsed.repeated.length,
+        resolved
+      },
       "Audit pass merged into backlog"
     );
     return { status: "ok", newTasks: parsed.tasks.length, newSuggestions: parsed.suggestions.length };
@@ -727,6 +754,7 @@ export class Orchestrator {
       process.off("SIGINT", sigintHandler);
       process.off("SIGTERM", sigtermHandler);
       saveBacklog(this.tasksPath, backlog);
+      this.remember();
       // Between waves the audit branch belongs to the user (they may check it out to review it)
       await this.gitManager.releaseAuditHead().catch(() => {});
     }

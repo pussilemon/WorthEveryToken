@@ -7,6 +7,11 @@ export interface SchedulerOptions {
   maxParallelWorkers: number;
 }
 
+/** A task skipped because of another one was never tried: its finding is still an open question. */
+export function wasNeverTried(task: Pick<Task, "status" | "failure_reason">): boolean {
+  return task.status === "skipped" && /^(?:Dependency \S+ failed|Missing dependency|Unmet dependency)/.test(task.failure_reason ?? "");
+}
+
 export type TaskExecutionOutcome = "completed" | "failed" | "skipped" | "aborted";
 
 export class DagScheduler {

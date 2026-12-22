@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Backlog, Suggestion } from "../config/schema.js";
+import type { Backlog, Memory, RememberedSuggestion, Suggestion } from "../config/schema.js";
 import { AUDIT_LENSES } from "../core/audit.js";
+import { loadMemory } from "../core/memory.js";
 import { writeFileAtomic } from "../utils/fs.js";
 
 export interface ReportData {
@@ -11,6 +12,8 @@ export interface ReportData {
   backlog: Backlog;
   totalCostUsd?: number;
   provider?: string;
+  /** What is remembered of this and earlier cycles (saveReport reads it from the output directory) */
+  memory?: Memory;
 }
 
 /** Text that is safe inside a Markdown table cell. */
@@ -32,7 +35,15 @@ export class Reporter {
     const failed = backlog.tasks.filter((t) => t.status === "failed");
     const skipped = backlog.tasks.filter((t) => t.status === "skipped");
     const pending = backlog.tasks.filter((t) => t.status === "pending" || t.status === "in_progress");
-    const suggestions = [...(backlog.suggestions ?? [])].sort((a, b) => IMPACT_ORDER[a.impact] - IMPACT_ORDER[b.impact]);
+    const byImpact = (a: Suggestion, b: Suggestion): number => IMPACT_ORDER[a.impact] - IMPACT_ORDER[b.impact];
+    // With a memory: no repetitions, nothing already decided, and what earlier cycles left open
+    const remembered = data.memory?.suggestions;
+    const thisCycle = remembered?.filter((s) => s.cycle === backlog.generated_at);
+    const suggestions: Array<Suggestion & Partial<RememberedSuggestion>> = [
+      ...(thisCycle?.filter((s) => s.status === "open") ?? backlog.suggestions ?? [])
+    ].sort(byImpact);
+    const stillOpen = (remembered ?? []).filter((s) => s.status === "open" && s.cycle !== backlog.generated_at).sort(byImpact);
+    const solved = (thisCycle ?? []).filter((s) => s.status === "done");
     const lensNames = Array.from({ length: backlog.audit_passes ?? 0 }, (_, i) => AUDIT_LENSES[i % AUDIT_LENSES.length]!.name);
 
     let md = `# WorthEveryToken (wet) Autonomous Audit Execution Report\n\n`;
@@ -46,7 +57,7 @@ export class Reporter {
     md += `- **Failed Tasks:** ${failed.length}\n`;
     md += `- **Skipped Tasks:** ${skipped.length}\n`;
     md += `- **Pending Tasks:** ${pending.length}\n`;
-    md += `- **Suggestions For Your Review:** ${suggestions.length}\n`;
+    md += `- **Suggestions For Your Review:** ${suggestions.length}${stillOpen.length > 0 ? ` (plus ${stillOpen.length} still open from earlier cycles)` : ""}\n`;
     if (totalCostUsd !== undefined) {
       md += `- **Estimated Cost:** $${totalCostUsd.toFixed(2)} USD (notional API price of the work; a subscription is not billed for it)\n`;
     }
@@ -107,8 +118,26 @@ export class Reporter {
         if (s.files.length > 0) md += `- **Files:** ${s.files.map((f) => `\`${f}\``).join(", ")}\n`;
         if (s.rationale) md += `- **Why:** ${s.rationale.replace(/\r?\n+/g, " ")}\n`;
         if (s.proposal) md += `- **Proposal:** ${s.proposal.replace(/\r?\n+/g, " ")}\n`;
+        for (const r of s.also_reported ?? []) md += `- **Also reported as:** ${cell(r.title)}${r.proposal ? `. ${cell(r.proposal)}` : ""}\n`;
+        if (s.related_tasks && s.related_tasks.length > 0) {
+          md += `- **Already worked on by:** ${s.related_tasks.map((id) => `\`${id}\``).join(", ")}. Check what is left of it\n`;
+        }
         md += `\n`;
       }
+    }
+    if (stillOpen.length > 0) {
+      md += `Still open from earlier cycles:\n\n`;
+      md += `| ID | Impact | Area | Suggestion |\n`;
+      md += `| :--- | :--- | :--- | :--- |\n`;
+      for (const s of stillOpen) md += `| \`${s.id}\` | ${s.impact} | ${cell(s.area)} | ${cell(s.title)} |\n`;
+      md += `\n`;
+    }
+    if (solved.length > 0) {
+      md += `Solved in the meantime: ${solved.map((s) => `\`${s.id}\` ${cell(s.title)}`).join(" · ")}\n\n`;
+    }
+    if (remembered && suggestions.length + stillOpen.length > 0) {
+      md += `None of these will be raised again. \`wet suggestions --reject <ids>\` discards the ones you do not want, `;
+      md += `\`wet suggestions --done <ids>\` closes the ones you took care of.\n\n`;
     }
 
     md += `## 5. Quality Gates\n\n`;
@@ -145,7 +174,7 @@ export class Reporter {
   public static saveReport(data: ReportData, outputDir = ".wet"): string {
     const fullPath = path.join(outputDir, this.reportFileName(data.auditBranch));
     fs.mkdirSync(outputDir, { recursive: true });
-    writeFileAtomic(fullPath, this.generateMarkdown(data));
+    writeFileAtomic(fullPath, this.generateMarkdown({ memory: loadMemory(outputDir), ...data }));
     return fullPath;
   }
 

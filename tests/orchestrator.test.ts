@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Orchestrator } from "../src/core/orchestrator.js";
-import { loadBacklog, loadConfig, saveBacklog } from "../src/config/loader.js";
+import { archiveBacklog, loadBacklog, loadConfig, saveBacklog } from "../src/config/loader.js";
+import { loadMemory, setSuggestionStatus, updateMemory } from "../src/core/memory.js";
 import { GlobalConfigSchema, type Backlog, type WetGlobalConfig } from "../src/config/schema.js";
 import type { ExecutionResult } from "../src/adapters/agent-adapter.js";
 import {
@@ -103,7 +104,7 @@ describe("Orchestrator", () => {
       "Product Logic, UX & Performance",
       "Correctness & Security"
     ]);
-    expect(adapter.calls.audit[0]!.prompt).toContain("(none: this is the first audit of this cycle)");
+    expect(adapter.calls.audit[0]!.prompt).toContain("(none: this is the first audit of this project)");
     expect(adapter.calls.audit[1]!.prompt).toContain("Guard add() against non-numbers");
     expect(adapter.calls.audit[1]!.prompt).toContain("Rethink the public API");
     // Audits read a throwaway checkout, with their own time limit
@@ -370,6 +371,81 @@ describe("Orchestrator", () => {
     expect(second.reportPath).toBe(first.reportPath);
     expect(await auditCommits("ai-weekend-audit-test")).toHaveLength(3);
     expect(adapter.calls.audit).toHaveLength(0);
+  });
+
+  it("remembers across cycles what was suggested, decided and left to do", async () => {
+    const idea = (title: string, files: string[], proposal = "") => ({ title, files, impact: "high", rationale: "Why it matters", proposal });
+    const wetDir = path.join(repo, ".wet");
+    const first = makeAdapter({
+      runAudit: async () =>
+        auditResult({
+          tasks: [rawTask("Guard add() against strings", ["src/math.js"]), rawTask("Document the noop helper", ["src/util.js"])],
+          suggestions: [
+            idea("Rethink the names of the public API", ["src/app.js"]),
+            idea("Replace the whole module system with ES modules", ["src/math.js"]),
+            idea("Ask for confirmation before the version is printed", ["src/app.js"])
+          ]
+        }),
+      // The quota ends before the second task
+      runTask: async (prompt, workdir) =>
+        prompt.includes("**ID:** T-002")
+          ? { exitCode: 429, status: "RATE_LIMITED", digest: null, output: "", rateLimitType: "weekly" }
+          : editTargets(prompt, workdir)
+    });
+    expect((await orchestrator(first).runWave({})).outcome).toBe("RATE_LIMITED_WEEKLY");
+    archiveBacklog(repo);
+    updateMemory(wetDir, (m) => setSuggestionStatus(m, ["S-002"], "rejected"));
+
+    const second = makeAdapter({
+      runAudit: async () =>
+        auditResult({
+          tasks: [rawTask("Replace the module system with ES modules", ["src/math.js"]), rawTask("Export the version as a string", ["src/app.js"])],
+          suggestions: [
+            idea("Rethink names of the public API functions", ["src/app.js"], "Start from add()"),
+            idea("Show a usage example in the readme", ["README.md"])
+          ],
+          resolved: ["S-003", "S-777"]
+        }),
+      runTask: editTargets
+    });
+    const res = await orchestrator(second).runWave({ maxAuditPasses: 1 });
+    // The task left behind runs first, without paying for another audit
+    expect(second.calls.task.map((c) => c.options?.taskId)).toEqual(["T-002", "T-003"]);
+    expect(res).toMatchObject({ outcome: "COMPLETED", tasksCompleted: 2 });
+    const prompt = second.calls.audit[0]!.prompt;
+    expect(prompt).toMatch(/Rejected by the developer[^\n]*\n- S-002 Replace the whole module system/);
+    expect(prompt).toContain("- S-001 Rethink the names of the public API (src/app.js)");
+
+    // Nothing is asked twice: neither the rejected idea as a task nor the open one in other words
+    expect(backlogNow().tasks.map((t) => [t.id, t.title])).toEqual([
+      ["T-002", "Document the noop helper"],
+      ["T-003", "Export the version as a string"]
+    ]);
+    expect(backlogNow().suggestions.map((s) => [s.id, s.title])).toEqual([["S-004", "Show a usage example in the readme"]]);
+    const memory = loadMemory(wetDir);
+    expect(memory.suggestions.map((s) => `${s.id} ${s.status}`)).toEqual(["S-001 open", "S-002 rejected", "S-003 done", "S-004 open"]);
+    expect(memory.suggestions[0]!.also_reported).toEqual([{ title: "Rethink names of the public API functions", proposal: "Start from add()" }]);
+
+    const report = fs.readFileSync(res.reportPath!, "utf-8");
+    expect(report).toContain("**Suggestions For Your Review:** 1 (plus 1 still open from earlier cycles)");
+    expect(report).toContain("| `S-001` | high | other | Rethink the names of the public API |");
+    expect(report).not.toContain("ES modules");
+  });
+
+  it("goes on when the memory cannot be written", async () => {
+    fs.mkdirSync(path.join(repo, ".wet", "memory.json"), { recursive: true });
+    const adapter = makeAdapter({
+      runAudit: async () => auditResult({ tasks: [rawTask("Tidy util", ["src/util.js"])] }),
+      runTask: editTargets
+    });
+    const realRename = fs.renameSync.bind(fs);
+    const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to).includes("memory")) throw new Error("read-only");
+      realRename(from, to);
+    });
+    const res = await orchestrator(adapter).runWave({ maxAuditPasses: 1 });
+    rename.mockRestore();
+    expect(res).toMatchObject({ outcome: "COMPLETED", tasksCompleted: 1 });
   });
 
   it("ends the cycle on a weekly limit, during an audit as well", async () => {

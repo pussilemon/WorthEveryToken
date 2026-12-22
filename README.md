@@ -42,6 +42,24 @@ you a branch to review and a report to read. Your checkout is never touched.
 When the quota renews, a new cycle starts by itself with a fresh audit. Work from an earlier cycle
 that you have not merged yet is built upon rather than redone.
 
+### How it avoids asking for the same thing twice
+
+`wet` keeps a memory of each repository, `.wet/memory.json`, that outlives the cycles:
+
+- **Every audit is told what is already known**: the suggestions waiting for you, those you rejected,
+  false positives and failed attempts of every cycle, plus the tasks of the current one.
+- **The answer is checked too.** A finding that repeats a known one in other words is recognised by
+  its files and wording, locally and without spending tokens. What it adds is noted on the original
+  suggestion instead of listing it again.
+- **Your decisions last.** `wet suggestions --reject S-004` and it is never raised again, nor done as a
+  task; `--done` closes what you took care of. An audit that finds a suggestion already solved in the
+  code closes it by itself.
+- **Nothing paid for is lost.** Tasks the last cycle found but had no quota left to run come first in
+  the next one. A task that failed gets a second chance in a later cycle, not a third.
+
+Failures, false positives and closed suggestions are forgotten after 90 days, since code changes; open
+and rejected suggestions stay. Finished tasks are not remembered: the audit sees them in the code.
+
 ### What it will not do
 
 - **Touch your checkout.** No checkout, stash, commit or file change in your working tree, whatever
@@ -127,6 +145,7 @@ git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 | `wet probe [--json]` | Read the quota and show the working hours and the plan |
 | `wet status` | Schedule, last known quota and backlog, without calling the provider |
 | `wet report` | Write and print the report of the current cycle |
+| `wet suggestions [ids] [--reject ids] [--done ids] [--reopen ids] [--all]` | List the improvements waiting for your decision (with ids: their details), or record what you decided |
 | `wet doctor` | Check provider CLI, quota probe, watcher, armed project, quality gates and whatever would keep a wave from starting now |
 | `wet init [--force]` | Write a `wet.config.yaml` with the quality gates that were detected |
 | `wet audit [--max-tasks N]` | One read-only audit pass: findings go to the backlog, no code is changed |
@@ -259,6 +278,8 @@ the report. A repository with no checks at all can still be worked on, but nothi
 | `~/.wet/calibration.json` | Measured burn rate per provider |
 | `~/.wet/logs/wet.log` | Everything `wet` did, in detail |
 | `<repo>/.wet/tasks.json` | The backlog of the current cycle (tasks and suggestions) |
+| `<repo>/.wet/memory.json` | What is remembered from one cycle to the next: suggestions with your decisions, failures, false positives |
+| `<repo>/.wet/tasks-completed-*.json` | The backlogs of finished cycles (the memory can be rebuilt from them, except your decisions) |
 | `<repo>/.wet/REPORT-<branch>.md` | The report, rewritten after every wave |
 | `<repo>/.wet/logs/` | Transcripts of the agent sessions |
 | `<repo>/.wet/worktrees/`, `<repo>/.wet/audit-head/` | Working copies, removed when a wave ends |

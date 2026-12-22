@@ -137,11 +137,17 @@ export function makeAdapter(
 }
 
 /** The text an agent prints at the end of a Phase 1 audit. */
-export function auditAnswer(payload: { tasks?: unknown[]; suggestions?: unknown[] }): string {
+export interface AuditPayload {
+  tasks?: unknown[];
+  suggestions?: unknown[];
+  resolved?: unknown[];
+}
+
+export function auditAnswer(payload: AuditPayload): string {
   return [
     "Here is what I found.",
     "<WET_BACKLOG_JSON>",
-    JSON.stringify({ tasks: payload.tasks ?? [], suggestions: payload.suggestions ?? [] }, null, 2),
+    JSON.stringify({ ...payload, tasks: payload.tasks ?? [], suggestions: payload.suggestions ?? [] }, null, 2),
     "</WET_BACKLOG_JSON>",
     "<WET_FIX_PLAN_MD>",
     "Summary of the plan",
@@ -150,7 +156,7 @@ export function auditAnswer(payload: { tasks?: unknown[]; suggestions?: unknown[
   ].join("\n");
 }
 
-export function auditResult(payload: { tasks?: unknown[]; suggestions?: unknown[] }): ExecutionResult {
+export function auditResult(payload: AuditPayload): ExecutionResult {
   return { exitCode: 0, status: "DONE", digest: null, output: auditAnswer(payload), metrics: { durationMs: 10 } };
 }
 

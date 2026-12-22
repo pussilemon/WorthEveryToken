@@ -4,12 +4,13 @@ import {
   TaskSchema,
   SuggestionSchema,
   isSafeRepoRelativePath,
-  type Backlog,
   type Task,
   type Suggestion,
   type TaskCategory
 } from "../config/schema.js";
 import { extractBalancedJson } from "../adapters/agent-adapter.js";
+import type { KnownFindings } from "./memory.js";
+import { normalizeTitle } from "./similarity.js";
 
 /**
  * Phase 1 looks at the project through one "lens" per pass, so that a whole quota cycle covers
@@ -59,25 +60,6 @@ export function lensForPass(pass: number): AuditLens & { round: number } {
   const index = Math.max(0, pass - 1);
   const lens = AUDIT_LENSES[index % AUDIT_LENSES.length]!;
   return { ...lens, round: Math.floor(index / AUDIT_LENSES.length) + 1 };
-}
-
-/** Compact list of what earlier passes already found, so a new audit does not repeat it. */
-export function describeKnownItems(backlog: Backlog | null, maxChars = 6000): string {
-  if (!backlog || (backlog.tasks.length === 0 && backlog.suggestions.length === 0)) {
-    return "(none: this is the first audit of this cycle)";
-  }
-  const lines: string[] = [];
-  for (const t of backlog.tasks) {
-    lines.push(`- [${t.status}] ${t.title} (${t.target_files.slice(0, 3).join(", ")})`);
-  }
-  for (const s of backlog.suggestions) {
-    lines.push(`- [suggestion] ${s.title}`);
-  }
-  let out = lines.join("\n");
-  if (out.length > maxChars) {
-    out = `${out.slice(0, maxChars)}\n... (${lines.length} items in total)`;
-  }
-  return out;
 }
 
 const CATEGORY_ALIASES: Record<string, TaskCategory> = {
@@ -188,19 +170,23 @@ export function extractAuditJson(output: string): unknown | null {
 export interface ParsedAudit {
   tasks: Task[];
   suggestions: Suggestion[];
+  /** Findings that repeat a known suggestion in other words (`id` is the known one) */
+  repeated: Array<{ id: string; title: string; proposal: string }>;
+  /** Known suggestions the agent says are solved in the code it read */
+  resolved: string[];
   /** Human readable notes about items that were dropped or converted */
   notes: string[];
 }
 
 export interface ParseAuditOptions {
-  /** Highest numeric task / suggestion id already used in this cycle */
+  /** Highest numeric task / suggestion id already used */
   lastTaskNumber?: number;
   lastSuggestionNumber?: number;
   maxTasks?: number;
   pass?: number;
   lens?: string;
-  /** Titles already known in this cycle (lower-cased) to drop duplicates */
-  knownTitles?: Set<string>;
+  /** What earlier passes and cycles found: repetitions are dropped */
+  known?: Pick<KnownFindings, "match">;
 }
 
 const pad = (n: number): string => String(n).padStart(3, "0");
@@ -220,7 +206,9 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
   }
 
   const notes: string[] = [];
-  const known = new Set(options.knownTitles ?? []);
+  // Titles of this same answer
+  const seen = new Set<string>();
+  const repeated: ParsedAudit["repeated"] = [];
   let taskNumber = options.lastTaskNumber ?? 0;
   let suggestionNumber = options.lastSuggestionNumber ?? 0;
   const idMap = new Map<string, string>();
@@ -229,7 +217,7 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
 
   const pushSuggestion = (raw: any, origin: string) => {
     const title = clip(String(raw?.title ?? "").trim(), 200);
-    if (title.length < 3 || known.has(title.toLowerCase())) return;
+    if (title.length < 3 || seen.has(normalizeTitle(title))) return;
     const candidate = {
       id: `S-${pad(suggestionNumber + 1)}`,
       title,
@@ -247,8 +235,15 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
       notes.push(`Dropped ${origin} "${title}": ${valid.error.issues[0]?.message ?? "invalid"}`);
       return;
     }
+    seen.add(normalizeTitle(title));
+    const { rationale, proposal, files } = valid.data;
+    const same = options.known?.match("suggestion", { title, text: `${rationale} ${proposal}`, files });
+    if (same) {
+      notes.push(`Skipped suggestion "${title}": it repeats ${same.id} "${same.title}" (${same.state})`);
+      if (same.state === "open") repeated.push({ id: same.id, title, proposal });
+      return;
+    }
     suggestionNumber++;
-    known.add(title.toLowerCase());
     suggestions.push(valid.data);
   };
 
@@ -259,7 +254,7 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
       notes.push("Dropped a task without a title");
       continue;
     }
-    if (known.has(title.toLowerCase())) {
+    if (seen.has(normalizeTitle(title))) {
       notes.push(`Skipped duplicate task "${title}"`);
       continue;
     }
@@ -273,12 +268,19 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
       notes.push(`Converted task "${title}" into a suggestion (${targetFiles.length === 0 ? "no target files" : "too large"})`);
       continue;
     }
+    const description = clip(String(raw.description ?? "").trim() || title, 4000);
+    const same = options.known?.match("task", { title, text: description, files: targetFiles });
+    if (same) {
+      seen.add(normalizeTitle(title));
+      notes.push(`Skipped task "${title}": it repeats ${same.id} "${same.title}" (${same.state})`);
+      // Tasks of this answer that depend on it wait for the one already queued
+      if (same.state === "queued" && typeof raw.id === "string") idMap.set(raw.id.trim(), same.id);
+      continue;
+    }
     if (options.maxTasks !== undefined && tasks.length >= options.maxTasks) {
       notes.push(`Dropped task "${title}": over the limit of ${options.maxTasks} tasks`);
       continue;
     }
-
-    const description = clip(String(raw.description ?? "").trim() || title, 4000);
     const criteria = asStringArray(raw.acceptance_criteria)
       .slice(0, 12)
       .map((c) => clip(c, 600));
@@ -302,7 +304,7 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
       continue;
     }
     taskNumber++;
-    known.add(title.toLowerCase());
+    seen.add(normalizeTitle(title));
     if (typeof raw.id === "string") idMap.set(raw.id.trim(), newId);
     tasks.push(valid.data);
   }
@@ -321,7 +323,8 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
     if (raw && typeof raw === "object") pushSuggestion(raw, "suggestion");
   }
 
-  return { tasks, suggestions, notes };
+  const resolved = Array.isArray(payload) ? [] : asStringArray(payload.resolved).filter((id) => /^S-\d{3,}$/.test(id));
+  return { tasks, suggestions, repeated, resolved: [...new Set(resolved)], notes };
 }
 
 /**

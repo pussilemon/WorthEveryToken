@@ -372,6 +372,51 @@ describe("wet command line", () => {
   );
 
   it(
+    "lists the suggestions and records what the user decides",
+    async () => {
+      expect((await wet(["suggestions"])).stdout).toBe("No suggestions yet.");
+      const tasksPath = path.join(repo, ".wet", "tasks.json");
+      const idea = (id: string, title: string, impact: "high" | "low") => ({
+        id,
+        title,
+        area: "ui_ux",
+        impact,
+        effort: "small" as const,
+        files: ["src/app.js"],
+        rationale: `Why ${id}`,
+        proposal: `How ${id}`
+      });
+      saveBacklog(
+        tasksPath,
+        makeBacklog([], { suggestions: [idea("S-001", "Shorten the menu", "low"), idea("S-002", "Translate every message", "high"), idea("S-003", "Colour the output", "low")] })
+      );
+
+      const list = await wet(["suggestions"]);
+      expect(list.stdout.indexOf("Translate every message")).toBeLessThan(list.stdout.indexOf("Shorten the menu"));
+      const detail = await wet(["suggestions", "s-002"]);
+      expect(detail.stdout).toContain("S-002 · Translate every message");
+      expect(detail.stdout).toContain("Proposal: How S-002");
+
+      const decided = await wet(["suggestions", "--reject", "S-001", "S-009", "--done", "S-002"]);
+      expect(decided.exitCode).toBe(1);
+      expect(decided.stdout).toBe("✓ rejected: S-001\n✓ done: S-002");
+      expect(decided.stderr).toContain("Unknown suggestion: S-009");
+
+      // The decision outlives the backlog it came from
+      fs.renameSync(tasksPath, path.join(repo, ".wet", "tasks-completed-2026-12-01.json"));
+      const left = await wet(["suggestions"]);
+      expect(left.stdout).toContain("S-003");
+      expect(left.stdout).not.toMatch(/Shorten|Translate/);
+      expect((await wet(["suggestions", "--all"])).stdout).toMatch(/S-001\s+rejected/);
+      expect((await wet(["status"])).stdout).toContain("Suggestions for your review: 1 ('wet suggestions')");
+
+      expect((await wet(["suggestions", "--reopen", "S-001"])).stdout).toBe("✓ open: S-001");
+      expect((await wet(["suggestions"])).stdout).toContain("Shorten the menu");
+    },
+    120_000
+  );
+
+  it(
     "quotes the burn rate of the plan the provider reported",
     async () => {
       // `wet status` never calls the provider, so a real provider name is safe here
@@ -545,7 +590,7 @@ describe("wet command line", () => {
       expect(run.stdout).toContain("=== Session finished: COMPLETED ===");
       expect(run.stdout).toMatch(/Tasks completed:\s+3 \(3 in this session\)/);
       expect(run.stdout).toMatch(/Tasks failed:\s+0/);
-      expect(run.stdout).toMatch(/Suggestions:\s+1 \(for your review, not applied\)/);
+      expect(run.stdout).toMatch(/Suggestions:\s+1 \(for your review, not applied: 'wet suggestions'\)/);
       const branch = /Audit branch:\s+(\S+)/.exec(run.stdout)![1]!;
       expect(branch).toMatch(/^ai-weekend-audit-\d{8}$/);
       const reportPath = /Report:\s+(\S+)/.exec(run.stdout)![1]!;

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MemorySchema, type RememberedSuggestion } from "../src/config/schema.js";
 import { Reporter } from "../src/telemetry/reporter.js";
 import { makeBacklog, makeTask, removeDir } from "./helpers.js";
 
@@ -101,6 +102,39 @@ describe("Reporter", () => {
     expect(md).toContain("- **Files:** `src/ui/menu.ts`");
     expect(md).toContain("- **Why:** New users do not understand the first screen.");
     expect(md).toContain("- **Proposal:** Ask one question at a time.");
+  });
+
+  it("leaves out what was decided and adds what is still open, when it knows the earlier cycles", () => {
+    const now = new Date().toISOString();
+    const remember = (id: string, extra: Partial<RememberedSuggestion>): RememberedSuggestion => ({
+      ...backlog.suggestions[0]!,
+      id,
+      title: `Idea ${id}`,
+      status: "open",
+      cycle: backlog.generated_at,
+      updated_at: now,
+      also_reported: [],
+      related_tasks: [],
+      ...extra
+    });
+    const memory = MemorySchema.parse({
+      suggestions: [
+        remember("S-001", { also_reported: [{ title: "Same idea | reworded", proposal: "Do it" }], related_tasks: ["T-001"] }),
+        remember("S-002", { status: "rejected" }),
+        remember("S-003", { status: "done" }),
+        remember("S-004", { cycle: "2026-01-01T00:00:00.000Z" }),
+        remember("S-005", { cycle: "2026-01-01T00:00:00.000Z", status: "rejected" })
+      ]
+    });
+    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, durationMs: 0, stopReason: "x", backlog, memory });
+    expect(md).toContain("**Suggestions For Your Review:** 1 (plus 1 still open from earlier cycles)");
+    expect(md).toContain("### S-001 · Idea S-001");
+    expect(md).toContain("- **Also reported as:** Same idea \\| reworded. Do it");
+    expect(md).toContain("- **Already worked on by:** `T-001`. Check what is left of it");
+    expect(md).toContain("| `S-004` | low | docs | Idea S-004 |");
+    expect(md).toContain("Solved in the meantime: `S-003` Idea S-003");
+    expect(md).toContain("wet suggestions --reject <ids>");
+    expect(md).not.toMatch(/Idea S-00[25]/);
   });
 
   it("says which quality gates were enforced and which were not", () => {

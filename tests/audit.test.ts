@@ -1,14 +1,14 @@
 import { describe, it, expect } from "vitest";
 import {
   AUDIT_LENSES,
-  describeKnownItems,
   extractAuditJson,
   highestItemNumber,
   lensForPass,
   parseAuditOutput,
   breakDependencyCycles
 } from "../src/core/audit.js";
-import { auditAnswer, makeBacklog, makeTask, rawTask } from "./helpers.js";
+import type { KnownMatch } from "../src/core/memory.js";
+import { auditAnswer, makeTask, rawTask } from "./helpers.js";
 
 describe("audit lenses", () => {
   it("gives every pass its own lens and revisits them in later rounds", () => {
@@ -22,17 +22,6 @@ describe("audit lenses", () => {
     // The product lens is the one that looks beyond bugs and tests
     expect(lensForPass(3).focus).toMatch(/User interface/);
     expect(lensForPass(3).focus).toMatch(/Logic and flow/);
-  });
-
-  it("summarises what is already known for the next pass", () => {
-    expect(describeKnownItems(null)).toContain("none");
-    const backlog = makeBacklog([makeTask("T-001", ["src/a.ts"], [], { title: "Fix crash", status: "completed" })], {
-      suggestions: [{ id: "S-001", title: "Redesign menu", area: "ui_ux", impact: "high", effort: "medium", files: [], rationale: "", proposal: "" }]
-    });
-    const text = describeKnownItems(backlog);
-    expect(text).toContain("[completed] Fix crash (src/a.ts)");
-    expect(text).toContain("[suggestion] Redesign menu");
-    expect(describeKnownItems(backlog, 20)).toContain("2 items in total");
   });
 });
 
@@ -59,7 +48,13 @@ describe("audit answer parsing", () => {
   });
 
   it("accepts empty lists as a valid 'nothing found' answer", () => {
-    expect(parseAuditOutput(auditAnswer({ tasks: [], suggestions: [] }))).toEqual({ tasks: [], suggestions: [], notes: [] });
+    expect(parseAuditOutput(auditAnswer({ tasks: [], suggestions: [] }))).toEqual({
+      tasks: [],
+      suggestions: [],
+      repeated: [],
+      resolved: [],
+      notes: []
+    });
   });
 
   it("assigns its own ids, continuing after the ones already used in the cycle", () => {
@@ -135,22 +130,34 @@ describe("audit answer parsing", () => {
     expect(parsed.notes.some((n) => n.includes("no target files"))).toBe(true);
   });
 
-  it("drops duplicates of known findings and respects the task limit", () => {
+  it("drops repetitions, keeps what they add to a known suggestion and respects the task limit", () => {
+    const states: Record<string, KnownMatch> = {
+      "Already known": { id: "T-007", title: "Known in other words", state: "queued" },
+      "Old idea": { id: "S-002", title: "The old idea", state: "open" },
+      "Unwanted idea": { id: "S-003", title: "The unwanted idea", state: "rejected" }
+    };
     const parsed = parseAuditOutput(
       auditAnswer({
         tasks: [
-          rawTask("Already known", ["a.ts"]),
-          rawTask("New one", ["b.ts"]),
-          rawTask("new ONE", ["c.ts"]),
+          rawTask("Already known", ["a.ts"], { id: "K" }),
+          rawTask("New one", ["b.ts"], { id: "N", depends_on: ["K"] }),
+          rawTask("new ONE!", ["c.ts"]),
           rawTask("New two", ["d.ts"]),
           rawTask("New three", ["e.ts"])
         ],
-        suggestions: [{ title: "Old idea" }, { title: "Fresh idea" }]
+        suggestions: [{ title: "Old idea", proposal: "One more detail" }, { title: "Unwanted idea" }, { title: "Fresh idea" }],
+        resolved: ["S-001", "S-001", "nonsense", 4]
       }),
-      { knownTitles: new Set(["already known", "old idea"]), maxTasks: 2 }
+      { known: { match: (_kind, finding) => states[finding.title] ?? null }, maxTasks: 2, lastSuggestionNumber: 3 }
     )!;
-    expect(parsed.tasks.map((t) => t.title)).toEqual(["New one", "New two"]);
-    expect(parsed.suggestions.map((s) => s.title)).toEqual(["Fresh idea"]);
+    expect(parsed.tasks.map((t) => [t.title, t.depends_on])).toEqual([
+      ["New one", ["T-007"]],
+      ["New two", []]
+    ]);
+    expect(parsed.suggestions.map((s) => [s.id, s.title])).toEqual([["S-004", "Fresh idea"]]);
+    expect(parsed.repeated).toEqual([{ id: "S-002", title: "Old idea", proposal: "One more detail" }]);
+    expect(parsed.resolved).toEqual(["S-001"]);
+    expect(parsed.notes).toContain('Skipped task "Already known": it repeats T-007 "Known in other words" (queued)');
   });
 
   it("translates dependencies to the new ids and forgets unknown ones", () => {

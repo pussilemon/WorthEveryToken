@@ -344,6 +344,42 @@ export const BacklogSchema = z.object({
   gates_baseline: z.array(GateBaselineSchema).default([])
 });
 
+// What wet remembers about a repository from one cycle to the next (.wet/memory.json): only what the
+// code itself cannot tell. A completed task is in the code, so it is not kept here.
+export const RememberedSuggestionSchema = SuggestionSchema.extend({
+  // open: waiting for the developer; rejected: never to be raised again; done: solved in the code
+  status: z.enum(["open", "rejected", "done"]).default("open"),
+  // The cycle that raised it (`generated_at` of its backlog)
+  cycle: z.string(),
+  updated_at: z.string().datetime(),
+  // The same finding in other words, reported by later passes
+  also_reported: z.array(z.object({ title: z.string(), proposal: z.string().default("") })).default([]),
+  // Completed tasks that worked on the same problem
+  related_tasks: z.array(z.string()).default([])
+});
+
+export const RememberedTaskSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string().default(""),
+  files: z.array(z.string()).default([]),
+  status: z.enum(["failed", "skipped"]),
+  reason: z.string().default(""),
+  cycle: z.string(),
+  updated_at: z.string().datetime()
+});
+
+export const MemorySchema = z.object({
+  version: z.literal(1).default(1),
+  // Ids keep counting across cycles, so S-004 or T-012 always means one thing
+  last_task_number: z.number().int().min(0).default(0),
+  last_suggestion_number: z.number().int().min(0).default(0),
+  // Archived backlogs already taken into account
+  archives: z.array(z.string()).default([]),
+  suggestions: z.array(RememberedSuggestionSchema).default([]),
+  tasks: z.array(RememberedTaskSchema).default([])
+});
+
 export const QualityGateCommandSchema = z.object({
   name: z.string(),
   cmd: z.string()
@@ -419,6 +455,9 @@ export type Suggestion = z.infer<typeof SuggestionSchema>;
 export type GateBaseline = z.infer<typeof GateBaselineSchema>;
 export type TaskDigest = z.infer<typeof TaskDigestSchema>;
 export type Backlog = z.infer<typeof BacklogSchema>;
+export type RememberedSuggestion = z.infer<typeof RememberedSuggestionSchema>;
+export type RememberedTask = z.infer<typeof RememberedTaskSchema>;
+export type Memory = z.infer<typeof MemorySchema>;
 export type WetConfig = z.infer<typeof ConfigSchema>;
 export type QualityGateCommand = z.infer<typeof QualityGateCommandSchema>;
 export type TaskCategory = z.infer<typeof TaskCategorySchema>;
