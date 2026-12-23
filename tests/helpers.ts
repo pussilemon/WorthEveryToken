@@ -47,6 +47,8 @@ export function makeBacklog(tasks: Task[], overrides: Partial<Backlog> = {}): Ba
     audit_passes: 1,
     empty_audit_streak: 0,
     gates_baseline: [],
+    audit_cost_usd: 0,
+    last_wave: null,
     ...overrides
   };
 }
@@ -86,6 +88,20 @@ export function twoTierBuckets(params: {
     }),
     bucket({ id: "weekly_all", role: "primary", durationHours: 168, usedPct: params.weeklyUsedPct, resetAt: at(params.weeklyResetInHours) })
   ];
+}
+
+/** agy: one weekly and one 5-hour quota per model group. Null: never used, so it has no reset yet. */
+export function agyBuckets(used: { gemini: number | null; claude: number | null }, now = new Date(), weeklyResetInHours = 20): QuotaBucket[] {
+  const at = (hours: number) => new Date(now.getTime() + hours * 3600_000).toISOString();
+  return (["gemini", "claude"] as const).flatMap((model) => {
+    const pct = used[model];
+    const group = model === "gemini" ? "Gemini Models" : "Claude and GPT models";
+    const id = model === "gemini" ? "gemini" : "3p";
+    return [
+      bucket({ id: `${id}-weekly`, model, group, usedPct: pct ?? 0, resetAt: pct === null ? null : at(weeklyResetInHours) }),
+      bucket({ id: `${id}-5h`, model, group, role: "sub_window", durationHours: 5, usedPct: 0, resetAt: null })
+    ];
+  });
 }
 
 export function usageOf(buckets: QuotaBucket[], provider: UsageSnapshot["provider"] = "custom", extra: Partial<UsageSnapshot> = {}): UsageSnapshot {
@@ -378,8 +394,9 @@ export const DONE = '<WET_EXIT_SIGNAL status="DONE"/>';
 // ---------------------------------------------------------------------------------------------
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli.ts");
-const TSX_LOADER = import.meta.resolve("tsx");
+/** The sources by default; WET_TEST_CLI points the same tests at a compiled copy, which starts twice as fast */
+const CLI_ENTRY = process.env.WET_TEST_CLI ?? path.join(REPO_ROOT, "src", "cli.ts");
+const LOADER = CLI_ENTRY.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [];
 
 export interface SystemTools {
   /** Directory to put first in PATH */
@@ -470,7 +487,7 @@ function wetEnvironment(options: WetRunOptions): Record<string, string> {
 }
 
 function wetProcess(args: string[], options: WetRunOptions) {
-  return execa(process.execPath, ["--import", TSX_LOADER, CLI_ENTRY, ...args], {
+  return execa(process.execPath, [...LOADER, CLI_ENTRY, ...args], {
     cwd: options.cwd,
     env: wetEnvironment(options),
     extendEnv: false,
@@ -538,7 +555,7 @@ export interface WetSession {
 export async function driveWet(
   options: WetRunOptions & { steps: Array<[waitFor: string, keys: string]>; entry?: string; args?: string[] }
 ): Promise<WetSession> {
-  const child = pty.spawn(process.execPath, ["--import", TSX_LOADER, options.entry ?? CLI_ENTRY, ...(options.args ?? [])], {
+  const child = pty.spawn(process.execPath, [...LOADER, options.entry ?? CLI_ENTRY, ...(options.args ?? [])], {
     cwd: options.cwd,
     cols: 100,
     rows: 50,

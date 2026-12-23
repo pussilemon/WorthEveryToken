@@ -1,7 +1,7 @@
 import type { AgentAdapter, UsageSnapshot } from "../adapters/agent-adapter.js";
 import type { QuotaBucket, WetGlobalConfig } from "../config/schema.js";
 import type { SafetyCheckResult } from "../core/orchestrator.js";
-import { classifyTopology } from "./quota-topology.js";
+import { classifyTopology, poolForModel, restrictToModel } from "./quota-topology.js";
 import { findCycleBucket } from "./planning.js";
 import { CycleGuard } from "./cycle-guard.js";
 import { checkUserActivity } from "./activity-guard.js";
@@ -46,6 +46,8 @@ export interface WaveGuards {
   /** Re-reads the quota from the provider (throttled unless forced) */
   refresh: (force?: boolean) => Promise<void>;
   live: () => LiveQuota;
+  /** The latest figures of every quota bucket */
+  buckets: () => QuotaBucket[];
 }
 
 /**
@@ -65,11 +67,9 @@ export function createWaveGuards(options: WaveGuardOptions): WaveGuards {
   let probeWorks = (options.initialUsage?.buckets.length ?? 0) > 0;
 
   const snapshot = (): LiveQuota => {
-    const topology = classifyTopology([...buckets.values()]);
-    const pool =
-      (options.selectedModel
-        ? topology.pools?.find((p) => p.model?.toLowerCase() === options.selectedModel!.toLowerCase())
-        : undefined) ?? { primary: topology.primaryBucket, subWindow: topology.subWindowBucket };
+    // The same view of the quota the plan was made with
+    const topology = restrictToModel(classifyTopology([...buckets.values()]), globalConfig.model_override);
+    const pool = poolForModel(topology, options.selectedModel) ?? { primary: topology.primaryBucket, subWindow: topology.subWindowBucket };
     const cycle = findCycleBucket(topology);
     const cycleUsedPct = cycle ? cycle.usedPct : null;
     if (cycleUsedPct !== null && (peakUsedPct === null || cycleUsedPct > peakUsedPct)) peakUsedPct = cycleUsedPct;
@@ -184,5 +184,5 @@ export function createWaveGuards(options: WaveGuardOptions): WaveGuards {
     return { allowed: true };
   };
 
-  return { onBeforeTaskCheck, onUsageObserved, refresh, live: snapshot };
+  return { onBeforeTaskCheck, onUsageObserved, refresh, live: snapshot, buckets: () => [...buckets.values()] };
 }

@@ -11,7 +11,8 @@ import {
   buildDeadlineExpiredResult,
   finalizeAdapterExecution,
   writeTranscript,
-  formatTimeLimit
+  formatTimeLimit,
+  TextCollector
 } from "./agent-adapter.js";
 import { buildSnapshot, parseCodexRolloutRateLimits } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
@@ -245,8 +246,8 @@ export class CodexAdapter implements AgentAdapter {
     const lastMessageFile = path.join(tmpDir, "last-message.txt");
     const args = this.buildArgs(options, lastMessageFile);
 
-    let fullOutput = "";
-    let fullStderr = "";
+    const stdout = new TextCollector(options.onChunk);
+    const stderr = new TextCollector();
     let exitCode: number | null | undefined;
     let errMessage: string | undefined;
 
@@ -258,14 +259,8 @@ export class CodexAdapter implements AgentAdapter {
         input: prompt,
         env: { ...process.env, CI: "1" }
       });
-      subprocess.stdout?.on("data", (chunk: Buffer) => {
-        const str = chunk.toString();
-        fullOutput += str;
-        options.onChunk?.(str);
-      });
-      subprocess.stderr?.on("data", (chunk: Buffer) => {
-        fullStderr += chunk.toString();
-      });
+      subprocess.stdout?.on("data", stdout.add);
+      subprocess.stderr?.on("data", stderr.add);
       exitCode = (await subprocess).exitCode;
     } catch (err: any) {
       exitCode = err?.exitCode ?? 1;
@@ -281,6 +276,8 @@ export class CodexAdapter implements AgentAdapter {
       // Codex did not reach a final message
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    const fullOutput = stdout.text;
+    const fullStderr = stderr.text;
     writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
 
     const streamText = extractTextFromCodexStream(fullOutput);

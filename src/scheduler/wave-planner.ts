@@ -1,5 +1,5 @@
 import type { QuotaPool, QuotaTopology } from "./quota-topology.js";
-import type { WorkHours } from "../config/schema.js";
+import type { QuotaBucket, WorkHours } from "../config/schema.js";
 import {
   ANY_TIME,
   addWorkTime,
@@ -68,6 +68,8 @@ export interface WavePlan {
   expectedUnusedPct?: number;
   /** Points of the cycle quota planned per hour of work (the window cap, or the measured speed if slower) */
   pctPerWorkHour?: number;
+  /** The quota has not been used since its last reset: the next reset is set by the first use */
+  untouched?: boolean;
 }
 
 export interface PlanCalibration {
@@ -98,8 +100,12 @@ export interface WavePlannerInput {
   config?: Partial<WavePlannerConfig>;
 }
 
-function failClosed(now: Date, summary: string): WavePlan {
+/** Providers start the clock of a quota at its first use: until then there is no reset to plan for. */
+const isUntouched = (bucket: QuotaBucket | null): boolean => bucket !== null && bucket.resetAt === null && bucket.usedPct === 0;
+
+function failClosed(now: Date, summary: string, untouched = false): WavePlan {
   return {
+    ...(untouched ? { untouched } : {}),
     action: "FAIL_CLOSED_UNKNOWN_RESET",
     wavesNeeded: 0,
     remainingPct: 0,
@@ -242,10 +248,9 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     const pools = cascadePools(topology);
     const open = pools.filter((pool) => pool.primary && pool.primary.usedPct < targetBurn - 2);
 
-    if (open.length === 0) {
-      const hardStop = topology.primaryBucket?.resetAt
-        ? new Date(new Date(topology.primaryBucket.resetAt).getTime() - hardStopMins * 60_000)
-        : now;
+    const burned = (summary: string): WavePlan => {
+      const resetAt = pools.find((pool) => pool.primary?.resetAt && !open.includes(pool))?.primary?.resetAt ?? topology.primaryBucket?.resetAt;
+      const hardStop = resetAt ? new Date(Date.parse(resetAt) - hardStopMins * 60_000) : now;
       return {
         action: "QUOTA_ALREADY_BURNED",
         wavesNeeded: 0,
@@ -255,10 +260,11 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
         nextWakeAt: null,
         waveIndex: 0,
         timeline: [],
-        summary: "All model cascade buckets have reached target burn limit.",
+        summary,
         selectedModel: null
       };
-    }
+    };
+    if (open.length === 0) return burned("All model cascade buckets have reached target burn limit.");
 
     const plans = open.map((pool) => ({
       pool,
@@ -278,6 +284,10 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     }));
 
     const usable = plans.filter((p) => p.plan.action !== "FAIL_CLOSED_UNKNOWN_RESET");
+    if (usable.length === 0 && open.length < pools.length && plans.every((p) => p.plan.untouched)) {
+      const idle = open.map((pool) => pool.primary?.group ?? pool.model).join(", ");
+      return burned(`The quota in use is spent. Not used yet in this cycle, so left alone: ${idle}.`);
+    }
     const waiting = usable
       .filter((p) => p.plan.nextWakeAt !== null)
       .sort((a, b) => a.plan.nextWakeAt!.getTime() - b.plan.nextWakeAt!.getTime());
@@ -294,6 +304,9 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
   // 3. Primary reset timestamp check (Level 5 fail-closed)
   if (topology.type !== "ROLLING_ONLY") {
     const primary = topology.primaryBucket;
+    if (isUntouched(primary)) {
+      return failClosed(now, "This quota has not been used since its last reset: its next reset is set by the first use, and the plan starts from there", true);
+    }
     if (!primary || !primary.resetAt || primary.confidence === "low") {
       return failClosed(now, "Fail-closed: primary reset timestamp is null or low confidence");
     }

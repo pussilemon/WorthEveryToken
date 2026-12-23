@@ -111,7 +111,7 @@ describe("global configuration store", () => {
 
   it("starts from a clean state when state.json is unreadable", () => {
     fs.writeFileSync(path.join(wetHome, "state.json"), "{ nope", "utf-8");
-    expect(loadMachineState()).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRefs: {} });
+    expect(loadMachineState()).toEqual({ activeProject: null, activeRunPid: null, activeRunRepo: null, lastKnownUsage: null, calibrationRefs: {} });
   });
 });
 
@@ -193,6 +193,29 @@ describe("run lock and process safety", () => {
       expect(result.signal).toBe("SIGTERM");
     } finally {
       child.kill("SIGKILL");
+    }
+  });
+
+  it("does not stop a session started by hand on another repository", async () => {
+    const child = execa("sleep", ["60"], { reject: false });
+    const pid = child.pid!;
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "wet-lock-other-"));
+    try {
+      armProject(repo);
+      fs.writeFileSync(getRunLockPath(), JSON.stringify({ pid, startedAt: new Date().toISOString() }));
+      updateMachineState((s) => {
+        s.activeRunPid = pid;
+        s.activeRunRepo = fs.realpathSync(other);
+      });
+      disarmProject();
+      armProject(repo);
+      armProject(repo, { forceReplace: true });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      expect(isRunLockHolder(pid)).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      removeDir(other);
     }
   });
 });

@@ -184,10 +184,13 @@ export function isRunLockHolder(pid: number): boolean {
   return lock !== null && lock.pid === pid && isLockOwnerAlive(lock);
 }
 
-/** Asks a running wave to stop (it saves its backlog and report before exiting). */
-function stopActiveRun(pid: number | null | undefined): void {
+/** Asks the wave running on `repoPath` to stop (it saves its backlog and report before exiting). */
+function stopActiveRun(state: MachineState, repoPath: string | undefined): void {
+  const pid = state.activeRunPid;
   // Never signal a PID that is not provably the wave: a stale PID may belong to another program
   if (!pid || !isRunLockHolder(pid)) return;
+  // A session the user started by hand on another repository is not ours to stop
+  if (state.activeRunRepo && repoPath && state.activeRunRepo !== repoPath) return;
   try {
     process.kill(pid, "SIGTERM");
     logger.info({ pid }, "Sent SIGTERM to the running wave");
@@ -222,14 +225,14 @@ export function armProject(
     }
 
     // Force replacement: terminate any active process running on the previous project
-    stopActiveRun(state.activeRunPid);
+    stopActiveRun(state, state.activeProject.repoPath);
   } else if (state.activeProject) {
     // Arming twice is not a reset: the schedule, the audit branch of the cycle and a pause the
     // user asked for all stay as they are. `forceReplace` starts the cycle over.
     if (!options.forceReplace) {
       return { success: true, activeProject: state.activeProject, alreadyArmed: true };
     }
-    stopActiveRun(state.activeRunPid);
+    stopActiveRun(state, canonicalPath);
   }
 
   const newProject: ActiveProject = {
@@ -248,7 +251,9 @@ export function armProject(
     breakerTrips: 0,
     lastOutcome: null,
     lastTickAt: null,
-    yieldingSince: null
+    yieldingSince: null,
+    // The wave may still be saving its backlog: it is set aside by the next check, which holds the lock
+    startOver: state.activeProject?.repoPath === canonicalPath
   };
 
   state.activeProject = newProject;
@@ -265,7 +270,7 @@ export function armProject(
 export function disarmProject(): ActiveProject | null {
   const state = loadMachineState();
   const previous = state.activeProject;
-  stopActiveRun(state.activeRunPid);
+  stopActiveRun(state, previous?.repoPath);
   state.activeProject = null;
   state.activeRunPid = null;
   saveMachineState(state);

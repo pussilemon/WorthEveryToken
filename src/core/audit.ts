@@ -222,7 +222,8 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
       id: `S-${pad(suggestionNumber + 1)}`,
       title,
       area: String(raw?.area ?? raw?.category ?? "other").trim().toLowerCase().replace(/[\s-]+/g, "_") || "other",
-      impact: normalizeEnum(raw?.impact ?? raw?.severity, ["high", "medium", "low"] as const, "medium"),
+      // A task turned into a suggestion brings its severity: "critical" is a high impact, not an unknown word
+      impact: normalizeEnum(/^\s*critical\s*$/i.test(String(raw?.impact ?? raw?.severity)) ? "high" : (raw?.impact ?? raw?.severity), ["high", "medium", "low"] as const, "medium"),
       effort: normalizeEnum(raw?.effort ?? raw?.estimated_complexity, ["small", "medium", "large"] as const, "medium"),
       files: normalizePaths(raw?.files ?? raw?.target_files),
       rationale: clip(String(raw?.rationale ?? raw?.description ?? "").trim(), 3000),

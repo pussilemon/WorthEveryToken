@@ -57,11 +57,14 @@ describe("Reporter", () => {
   it("summarises the cycle, the commits and how to review them", () => {
     const md = Reporter.generateMarkdown({
       auditBranch: backlog.audit_branch,
-      durationMs: 90_000,
-      stopReason: "Rate limit encountered (5h)",
-      backlog,
-      provider: "claude",
-      totalCostUsd: 1.5
+      backlog: {
+        ...backlog,
+        // The audits cost too, not only the tasks
+        audit_cost_usd: 1.25,
+        tasks: backlog.tasks.map((t) => (t.id === "T-001" ? { ...t, metrics: { fallback_triggered: false, estimated_cost_usd: 0.25 } } : t)),
+        last_wave: { duration_ms: 90_000, stop_reason: "Rate limit encountered (5h)" }
+      },
+      provider: "claude"
     });
     expect(md).toContain("**Audit Branch:** `ai-weekend-audit-20261207` (started from `main`)");
     expect(md).toContain("**Provider:** claude");
@@ -79,7 +82,7 @@ describe("Reporter", () => {
   });
 
   it("lists commits, failures and queued work in tables that survive odd characters", () => {
-    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, durationMs: 0, stopReason: "x", backlog });
+    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, backlog });
     // What the audit found next to what the agent did about it
     expect(md).toContain("| SHA | Task ID | Category | Finding | Change | Tests Added |");
     expect(md).toContain("| `abcdef1` | `T-001` | bug (high) | Fix crash on empty input | Guard against empty \\| input | +2 |");
@@ -94,7 +97,7 @@ describe("Reporter", () => {
   });
 
   it("presents suggestions for human review, most valuable first", () => {
-    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, durationMs: 0, stopReason: "x", backlog });
+    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, backlog });
     expect(md).toContain("## 4. Suggestions (Not Applied: They Need Your Decision)");
     expect(md).toContain("Nothing below was changed in the code.");
     expect(md.indexOf("S-002 · Rework the onboarding flow")).toBeLessThan(md.indexOf("S-001 · Low value idea"));
@@ -126,7 +129,7 @@ describe("Reporter", () => {
         remember("S-005", { cycle: "2026-01-01T00:00:00.000Z", status: "rejected" })
       ]
     });
-    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, durationMs: 0, stopReason: "x", backlog, memory });
+    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, backlog, memory });
     expect(md).toContain("**Suggestions For Your Review:** 1 (plus 1 still open from earlier cycles)");
     expect(md).toContain("### S-001 · Idea S-001");
     expect(md).toContain("- **Also reported as:** Same idea \\| reworded. Do it");
@@ -138,11 +141,11 @@ describe("Reporter", () => {
   });
 
   it("says which quality gates were enforced and which were not", () => {
-    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, durationMs: 0, stopReason: "x", backlog });
+    const md = Reporter.generateMarkdown({ auditBranch: backlog.audit_branch, backlog });
     expect(md).toContain("- ✅ **test** (`npm test`): enforced on every task");
     expect(md).toContain("- ⚠️ **lint** (`npm run lint`): NOT enforced, already failing on the unmodified code: 3 errors");
 
-    const bare = Reporter.generateMarkdown({ auditBranch: "b", durationMs: 0, stopReason: "x", backlog: makeBacklog([], { audit_passes: 0 }) });
+    const bare = Reporter.generateMarkdown({ auditBranch: "b", backlog: makeBacklog([], { audit_passes: 0 }) });
     expect(bare).toContain("No quality gate was configured or detected");
     expect(bare).toContain("*No tasks were completed in this session.*");
     expect(bare).toContain("*None. All scheduled tasks passed successfully.*");
@@ -153,13 +156,14 @@ describe("Reporter", () => {
   });
 
   it("keeps one report per audit branch and finds the most recent one", () => {
-    const first = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261130", durationMs: 0, stopReason: "old", backlog }, dir);
+    const first = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261130", backlog }, dir);
     expect(path.basename(first)).toBe("REPORT-ai-weekend-audit-20261130.md");
     const past = new Date(Date.now() - 3600_000);
     fs.utimesSync(first, past, past);
 
-    const second = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261207", durationMs: 0, stopReason: "wave 1", backlog }, dir);
-    const again = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261207", durationMs: 0, stopReason: "wave 2", backlog }, dir);
+    const withWave = (reason: string) => ({ ...backlog, last_wave: { duration_ms: 0, stop_reason: reason } });
+    const second = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261207", backlog: withWave("wave 1") }, dir);
+    const again = Reporter.saveReport({ auditBranch: "ai-weekend-audit-20261207", backlog: withWave("wave 2") }, dir);
     expect(again).toBe(second);
     expect(fs.readFileSync(second, "utf-8")).toContain("wave 2");
     expect(fs.readdirSync(dir).filter((f) => f.startsWith("REPORT-")).sort()).toEqual([

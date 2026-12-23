@@ -316,7 +316,7 @@ describe("wet command line", () => {
 
       const missing = await wet(["report"]);
       expect(missing.exitCode).toBe(1);
-      expect(missing.stderr).toContain(`No backlog found at ${path.join(repo, ".wet", "tasks.json")}`);
+      expect(missing.stderr).toContain(`No backlog and no report found in ${path.join(repo, ".wet")}`);
 
       await wet(["arm"]);
       await wet(["probe"]);
@@ -657,6 +657,27 @@ describe("wet command line", () => {
       expect(broken.stdout).toContain(`ERROR: Repository path does not exist: ${repo}`);
     },
     150_000
+  );
+
+  it(
+    "shows the last report between two cycles, and leaves the worktrees of a running wave alone",
+    async () => {
+      const report = path.join(repo, ".wet", "REPORT-ai-weekend-audit-20261201.md");
+      fs.mkdirSync(path.dirname(report), { recursive: true });
+      fs.writeFileSync(report, "# The report of last week\n");
+      const shown = await wet(["report"]);
+      expect(shown.exitCode).toBe(0);
+      expect(shown.stdout).toContain("# The report of last week");
+
+      const worktree = path.join(repo, ".wet", "worktrees", "T-007");
+      await git(repo, "worktree", "add", "-q", "-b", "wet-task-T-007", worktree);
+      fs.writeFileSync(path.join(wetHome, "run.lock"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+      const refused = await wet(["cleanup"]);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr).toContain(`Another WorthEveryToken run is active (PID ${process.pid})`);
+      expect(fs.existsSync(worktree)).toBe(true);
+    },
+    60_000
   );
 
   it(

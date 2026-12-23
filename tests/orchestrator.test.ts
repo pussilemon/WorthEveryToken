@@ -6,9 +6,11 @@ import { archiveBacklog, loadBacklog, loadConfig, saveBacklog } from "../src/con
 import { loadMemory, setSuggestionStatus, updateMemory } from "../src/core/memory.js";
 import { GlobalConfigSchema, type Backlog, type WetGlobalConfig } from "../src/config/schema.js";
 import type { ExecutionResult } from "../src/adapters/agent-adapter.js";
+import { GitManager } from "../src/git/git-manager.js";
 import {
   DIGEST,
   DONE,
+  agyBuckets,
   auditResult,
   bucket,
   git,
@@ -475,6 +477,103 @@ describe("Orchestrator", () => {
       ["pending", null]
     ]);
     expect(adapter.calls.task).toHaveLength(1);
+  });
+
+  it("does not end the cycle because a quota it is not using is spent", async () => {
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/util.js"])]));
+    const adapter = makeAdapter({
+      runTask: async () => ({ exitCode: 1, status: "FAILED", digest: null, output: "", error: "agent crashed" }),
+      probeUsage: async () => usageOf(agyBuckets({ gemini: 40, claude: 100 }))
+    });
+    const res = await orchestrator(adapter).runWave({ maxAuditPasses: 1, selectedModel: "gemini" });
+    expect(res).toMatchObject({ outcome: "COMPLETED", tasksFailed: 1 });
+    expect(backlogNow().tasks[0]).toMatchObject({ status: "failed", failure_reason: "agent crashed" });
+  });
+
+  it("opens the circuit breaker when the worktrees cannot be created", async () => {
+    saveBacklog(tasksPath(), makeBacklog(["T-001", "T-002", "T-003", "T-004", "T-005"].map((id) => makeTask(id, [`src/${id}.js`])), { audit_passes: 9 }));
+    const real = GitManager.prototype.createWorktree;
+    vi.spyOn(GitManager.prototype, "createWorktree").mockImplementation(function (this: GitManager, id: string) {
+      return id.startsWith("T-") ? Promise.reject(new Error("No space left on device")) : real.call(this, id);
+    });
+    const res = await orchestrator(makeAdapter()).runWave({});
+    expect(res).toMatchObject({ outcome: "CIRCUIT_BREAKER", tasksFailed: 3 });
+    expect(backlogNow().tasks.map((t) => t.status)).toEqual(["failed", "failed", "failed", "pending", "pending"]);
+    expect(backlogNow().tasks[0]!.failure_reason).toContain("No space left on device");
+  });
+
+  it("verifies and commits the work of an agent that committed by itself", async () => {
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/util.js"])], { audit_passes: 9 }));
+    const adapter = makeAdapter({
+      runTask: async (prompt, workdir) => {
+        const result = await editTargets(prompt, workdir);
+        await git(workdir, "commit", "-qam", "agent: my own commit");
+        fs.appendFileSync(path.join(workdir, "src", "util.js"), "// and a later change\n");
+        return result;
+      }
+    });
+    const res = await orchestrator(adapter).runWave({});
+    expect(res).toMatchObject({ tasksCompleted: 1, tasksFailed: 0 });
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-001 implementation [T-001]"]);
+    const file = await git(repo, "show", "ai-weekend-audit-test:src/util.js");
+    expect(file).toContain("// improved by T-001");
+    expect(file).toContain("// and a later change");
+  });
+
+  it("goes on from the user's code once the audit branch was merged, and never moves one with work of its own", async () => {
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/util.js"]), makeTask("T-002", ["src/app.js"])], { audit_passes: 9 }));
+    const adapter = makeAdapter({ runTask: editTargets });
+    let runs = 0;
+    const once = async () => (runs++ === 0 ? { allowed: true } : { allowed: false, reason: "enough", outcome: "STOPPED" as const });
+    await orchestrator(adapter).runWave({ onBeforeTaskCheck: once });
+    expect(await auditCommits("ai-weekend-audit-test")).toHaveLength(1);
+
+    // The user merges what is there and goes on working
+    await git(repo, "merge", "-q", "--no-edit", "ai-weekend-audit-test");
+    fs.writeFileSync(path.join(repo, "src", "new.js"), "exports.fresh = true;\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "my new module");
+    await orchestrator(adapter).runWave({});
+    expect(await git(repo, "show", "ai-weekend-audit-test:src/new.js")).toBe("exports.fresh = true;");
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
+
+    // Not merged this time: the branch keeps its own commits
+    fs.writeFileSync(path.join(repo, "src", "other.js"), "exports.other = true;\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "another module");
+    await orchestrator(adapter).runWave({});
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
+  });
+
+  it("gives a second cycle of the same day its own branch and report", async () => {
+    const adapter = () => makeAdapter({ runAudit: async () => auditResult({ tasks: [rawTask("Tidy util", ["src/util.js"])] }), runTask: editTargets });
+    const first = await orchestrator(adapter()).runWave({ maxAuditPasses: 1 });
+    const branch = backlogNow().audit_branch;
+    archiveBacklog(repo);
+    const second = await orchestrator(adapter()).runWave({ maxAuditPasses: 1 });
+    expect(backlogNow().audit_branch).toBe(`${branch}-2`);
+    expect(second.reportPath).not.toBe(first.reportPath);
+    expect(fs.existsSync(first.reportPath!)).toBe(true);
+  });
+
+  it("counts audits and repairs in the cost and in the budget", async () => {
+    const cost = (usd: number) => ({ metrics: { durationMs: 10, estimatedCostUsd: usd } });
+    const adapter = makeAdapter({
+      runAudit: async () => ({ ...auditResult({ tasks: [rawTask("Rework add()", ["src/math.js"])] }), ...cost(1) }),
+      runTask: async (_prompt, workdir) => {
+        fs.writeFileSync(path.join(workdir, "src", "math.js"), BROKEN_MATH);
+        return { ...done(["src/math.js"]), ...cost(0.5) };
+      },
+      runRepair: async (_prompt, workdir) => {
+        fs.writeFileSync(path.join(workdir, "src", "math.js"), GOOD_MATH);
+        return { ...done(["src/math.js"]), ...cost(0.25) };
+      }
+    });
+    const res = await orchestrator(adapter).runWave({ maxBudget: 1.7 });
+    expect(backlogNow()).toMatchObject({ audit_cost_usd: 1, last_wave: { stop_reason: "Session budget reached ($1.75 of $1.70)" } });
+    expect(backlogNow().tasks[0]!.metrics!.estimated_cost_usd).toBe(0.75);
+    expect(res.outcome).toBe("BUDGET_REACHED");
+    expect(fs.readFileSync(res.reportPath!, "utf-8")).toContain("$1.75 USD");
   });
 
   it("stops after repeated failures instead of burning quota on a broken setup", async () => {

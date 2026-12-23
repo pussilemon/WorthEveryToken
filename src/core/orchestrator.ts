@@ -15,6 +15,7 @@ import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { QualityGatesRunner } from "./quality-gates.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { CycleGuard } from "../scheduler/cycle-guard.js";
+import { classifyTopology, poolForModel } from "../scheduler/quota-topology.js";
 import { Reporter } from "../telemetry/reporter.js";
 import {
   compilePrompt,
@@ -25,12 +26,12 @@ import {
   quarantineBacklog
 } from "../config/loader.js";
 import {
-  AUDIT_LENSES,
   breakDependencyCycles,
   highestItemNumber,
   lensForPass,
   parseAuditOutput
 } from "./audit.js";
+import { auditsRanDry } from "./cycle.js";
 import { KnownFindings, loadMemory, noteRepeated, setSuggestionStatus, tasksLeftBehind, updateMemory } from "./memory.js";
 import { logger } from "../utils/logger.js";
 import { loadGlobalConfig } from "../config/global-store.js";
@@ -108,6 +109,10 @@ export class Orchestrator {
   private stopOutcome: WaveOutcome = "COMPLETED";
   private rateLimitReset?: string;
   private lastQuotaVerifyMs = 0;
+  /** The model of the sessions being run: it tells which quota they draw from */
+  private modelInUse: string | null = null;
+  /** Notional cost of this wave so far: audits, tasks and repairs */
+  private waveCostUsd = 0;
 
   constructor(config: WetConfig, adapter?: AgentAdapter, globalConfig?: WetGlobalConfig) {
     this.config = config;
@@ -174,8 +179,11 @@ export class Orchestrator {
     this.lastQuotaVerifyMs = Date.now();
     try {
       const usage = await this.adapter.probeUsage();
-      const primary = usage.buckets.filter((b) => b.role === "primary").sort((a, b) => b.usedPct - a.usedPct)[0];
-      const sub = usage.buckets.filter((b) => b.role === "sub_window").sort((a, b) => b.usedPct - a.usedPct)[0];
+      // With one quota per model group only the one in use matters: another being empty proves nothing
+      const pool = poolForModel(classifyTopology(usage.buckets), this.modelInUse);
+      const fullest = (role: QuotaBucket["role"]) => usage.buckets.filter((b) => b.role === role).sort((a, b) => b.usedPct - a.usedPct)[0];
+      const primary = pool ? pool.primary : fullest("primary");
+      const sub = pool ? pool.subWindow : fullest("sub_window");
       if (primary && primary.usedPct >= EXHAUSTED_PCT) return { type: "weekly", reset: primary.resetAt ?? undefined };
       if (sub && sub.usedPct >= EXHAUSTED_PCT) return { type: "5h", reset: sub.resetAt ?? undefined };
     } catch {
@@ -190,12 +198,14 @@ export class Orchestrator {
     return {
       generated_at: new Date().toISOString(),
       base_branch: await this.gitManager.resolveBaseRef(),
-      audit_branch: this.gitManager.auditBranch,
+      audit_branch: await this.gitManager.useNewAuditBranch(),
       tasks,
       suggestions: [],
       audit_passes: 0,
       empty_audit_streak: 0,
-      gates_baseline: []
+      gates_baseline: [],
+      audit_cost_usd: 0,
+      last_wave: null
     };
   }
 
@@ -259,8 +269,9 @@ export class Orchestrator {
       });
 
       const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
+      this.modelInUse = options.selectedModel ?? modelProfile.model;
       result = await this.adapter.runAudit(auditPrompt, auditWorktreePath, {
-        model: options.selectedModel ?? modelProfile.model,
+        model: this.modelInUse,
         extraFlags: modelProfile.extraFlags,
         timeoutSec: this.auditTimeoutSec,
         deadlineAt: options.deadlineAt,
@@ -272,6 +283,9 @@ export class Orchestrator {
     }
 
     if (result.observedBuckets) options.onUsageObserved?.(result.observedBuckets);
+    const costUsd = result.metrics?.estimatedCostUsd ?? 0;
+    this.waveCostUsd += costUsd;
+    backlog.audit_cost_usd += costUsd;
 
     // An answer that contains a backlog is a finished audit, whatever the exit status says
     const parsed = parseAuditOutput(result.output, {
@@ -358,6 +372,7 @@ export class Orchestrator {
     this.stopReason = "Backlog completed";
     this.stopOutcome = "COMPLETED";
     this.rateLimitReset = undefined;
+    this.waveCostUsd = 0;
 
     await this.gitManager.checkPreflight();
 
@@ -416,6 +431,8 @@ export class Orchestrator {
       }
       throw err;
     }
+    // The branch and the backlog that names it exist together, whatever happens from here on
+    saveBacklog(this.tasksPath, backlog);
 
     // A previous wave that was killed leaves tasks marked in_progress: the run lock guarantees
     // nobody else is working on them, so they go back to the queue.
@@ -445,9 +462,14 @@ export class Orchestrator {
     const completedBefore = backlog.tasks.filter((t) => t.status === "completed").length;
     let auditPassesThisWave = 0;
     let consecutiveAuditFailures = 0;
-    let waveCostUsd = 0;
 
     const activeBacklog = backlog;
+    /** The report of the cycle so far, with how this wave ended (also kept for a later `wet report`) */
+    const saveReport = (): string => {
+      activeBacklog.last_wave = { duration_ms: Date.now() - startTime, stop_reason: this.stopReason };
+      saveBacklog(this.tasksPath, activeBacklog);
+      return Reporter.saveReport({ auditBranch, backlog: activeBacklog, provider: this.adapter.provider }, this.wetDir);
+    };
     let handlingSignal = false;
     const handleSignal = async (sig: string) => {
       if (handlingSignal) return;
@@ -457,11 +479,7 @@ export class Orchestrator {
       for (const t of activeBacklog.tasks) {
         if (t.status === "in_progress") t.status = "pending";
       }
-      saveBacklog(this.tasksPath, activeBacklog);
-      Reporter.saveReport(
-        { auditBranch, durationMs: Date.now() - startTime, stopReason: this.stopReason, backlog: activeBacklog, provider: this.adapter.provider },
-        this.wetDir
-      );
+      saveReport();
       await this.gitManager.cleanupAll();
       process.exit(0);
     };
@@ -506,8 +524,8 @@ export class Orchestrator {
         }
       }
 
-      if (sessionBudget > 0 && waveCostUsd >= sessionBudget) {
-        this.requestStop("BUDGET_REACHED", `Session budget reached ($${waveCostUsd.toFixed(2)} of $${sessionBudget.toFixed(2)})`);
+      if (sessionBudget > 0 && this.waveCostUsd >= sessionBudget) {
+        this.requestStop("BUDGET_REACHED", `Session budget reached ($${this.waveCostUsd.toFixed(2)} of $${sessionBudget.toFixed(2)})`);
         return false;
       }
 
@@ -526,11 +544,11 @@ export class Orchestrator {
 
       const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
       const effectiveModel = options.selectedModel ?? modelProfile.model;
+      this.modelInUse = effectiveModel;
       const save = () => saveBacklog(this.tasksPath, activeBacklog);
 
       logger.info({ taskId: task.id, provider: this.adapter.provider, model: effectiveModel }, "Executing task in isolated worktree");
       const taskStartMs = Date.now();
-      const worktreePath = await this.gitManager.createWorktree(task.id);
 
       const requeue = async (): Promise<TaskExecutionOutcome> => {
         task.status = "pending";
@@ -561,6 +579,8 @@ export class Orchestrator {
       };
 
       try {
+        // Inside the try: a disk that is full must open the circuit breaker, not fail the whole queue
+        const worktreePath = await this.gitManager.createWorktree(task.id);
         const prompt = compilePrompt("prompts/phase2-execute.md", {
           TASK_ID: task.id,
           TASK_TITLE: task.title,
@@ -590,7 +610,7 @@ export class Orchestrator {
         });
 
         if (result.observedBuckets) options.onUsageObserved?.(result.observedBuckets);
-        waveCostUsd += result.metrics?.estimatedCostUsd ?? 0;
+        this.waveCostUsd += result.metrics?.estimatedCostUsd ?? 0;
 
         task.metrics = {
           provider: this.adapter.provider,
@@ -613,6 +633,7 @@ export class Orchestrator {
           return "skipped";
         }
 
+        await this.gitManager.foldAgentCommits(worktreePath);
         const changedByAgent = await this.gitManager.listChangedFiles(worktreePath);
         if (result.status !== "DONE") {
           // An agent that exited cleanly and left changes behind simply forgot the completion marker:
@@ -655,6 +676,12 @@ export class Orchestrator {
           modelProfile.extraFlags,
           { ...runLimits, logDir: this.logsDir }
         );
+
+        if (repairOutcome.costUsd) {
+          this.waveCostUsd += repairOutcome.costUsd;
+          task.metrics.estimated_cost_usd = (task.metrics.estimated_cost_usd ?? 0) + repairOutcome.costUsd;
+        }
+        await this.gitManager.foldAgentCommits(worktreePath);
 
         if (repairOutcome.rateLimited) {
           this.requestRateLimitStop(repairOutcome.rateLimitType ?? "5h", repairOutcome.rateLimitReset);
@@ -719,7 +746,7 @@ export class Orchestrator {
           break;
         }
         // Give up early only after every lens had its turn and two passes in a row came back empty
-        if (backlog.audit_passes >= AUDIT_LENSES.length && backlog.empty_audit_streak >= 2) {
+        if (auditsRanDry(backlog)) {
           this.stopReason = "The last two audit passes found nothing left to improve";
           break;
         }
@@ -759,18 +786,7 @@ export class Orchestrator {
       await this.gitManager.releaseAuditHead().catch(() => {});
     }
 
-    const totalCostUsd = backlog.tasks.reduce((sum, t) => sum + (t.metrics?.estimated_cost_usd ?? 0), 0);
-    const reportPath = Reporter.saveReport(
-      {
-        auditBranch,
-        durationMs: Date.now() - startTime,
-        stopReason: this.stopReason,
-        backlog,
-        provider: this.adapter.provider,
-        ...(totalCostUsd > 0 ? { totalCostUsd } : {})
-      },
-      this.wetDir
-    );
+    const reportPath = saveReport();
     logger.info({ reportPath, outcome: this.stopOutcome }, "Wave finished. Report generated.");
 
     const completedCount = backlog.tasks.filter((t) => t.status === "completed").length;

@@ -10,7 +10,8 @@ import {
   finalizeAdapterExecution,
   fitPromptToArgv,
   writeTranscript,
-  formatTimeLimit
+  formatTimeLimit,
+  TextCollector
 } from "./agent-adapter.js";
 import type { CustomProviderConfig, WetGlobalConfig } from "../config/schema.js";
 
@@ -114,8 +115,8 @@ export class CustomAdapter implements AgentAdapter {
   ): Promise<ExecutionResult> {
     const startTime = Date.now();
     const finalArgs = [...invocation.args, ...(options.extraFlags ?? [])];
-    let fullOutput = "";
-    let fullStderr = "";
+    const stdout = new TextCollector(options.onChunk);
+    const stderr = new TextCollector(options.onChunk);
 
     const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? 1800, options.deadlineAt);
     if (timeoutCheck.expired) {
@@ -133,16 +134,8 @@ export class CustomAdapter implements AgentAdapter {
         env: { ...(process.env as Record<string, string>) }
       });
 
-      subprocess.stdout?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        fullOutput += text;
-        options.onChunk?.(text);
-      });
-      subprocess.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        fullStderr += text;
-        options.onChunk?.(text);
-      });
+      subprocess.stdout?.on("data", stdout.add);
+      subprocess.stderr?.on("data", stderr.add);
 
       exitCode = (await subprocess).exitCode;
     } catch (err: any) {
@@ -152,6 +145,8 @@ export class CustomAdapter implements AgentAdapter {
         : err?.shortMessage || err?.message || String(err);
     }
 
+    const fullOutput = stdout.text;
+    const fullStderr = stderr.text;
     writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
 
     return finalizeAdapterExecution({

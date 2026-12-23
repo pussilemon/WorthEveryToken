@@ -46,6 +46,8 @@ export class GitManager {
   public readonly auditHeadDir: string;
   public readonly auditWorktreePath: string;
   private integrationMutex: Promise<void> = Promise.resolve();
+  /** The commit each task worktree started from */
+  private readonly startCommits = new Map<string, string>();
   private identityArgs: string[] | null = null;
 
   constructor(options: GitManagerOptions = {}) {
@@ -108,6 +110,16 @@ export class GitManager {
   /** A cycle keeps one audit branch for all its waves, even when they span several days. */
   public useAuditBranch(branch: string): void {
     this.auditBranch = branch;
+  }
+
+  /**
+   * A new cycle gets a branch (and a report) of its own, also when an earlier one was started on the
+   * same day: ai-weekend-audit-20261207, then ai-weekend-audit-20261207-2.
+   */
+  public async useNewAuditBranch(): Promise<string> {
+    const name = this.auditBranch;
+    for (let n = 2; await this.refExists(`refs/heads/${this.auditBranch}`); n++) this.auditBranch = `${name}-${n}`;
+    return this.auditBranch;
   }
 
   private async refExists(ref: string): Promise<boolean> {
@@ -268,6 +280,8 @@ export class GitManager {
       await this.execGit(["branch", this.auditBranch, baseRef]);
     } else if (!resume) {
       logger.info({ branch: this.auditBranch }, "Audit branch already exists. Using existing branch.");
+    } else {
+      await this.catchUpWithBase();
     }
 
     // Zero-Touch Git: Maintain dedicated hidden worktree .wet/audit-head attached to auditBranch
@@ -300,6 +314,25 @@ export class GitManager {
     }
 
     return this.auditBranch;
+  }
+
+  /**
+   * When the user has merged the audit branch in the middle of a cycle and gone on working, the next
+   * wave must build on their code. Everything on the audit branch is in the base by then, so moving it
+   * forward loses nothing; a branch with work of its own is left where it is.
+   */
+  private async catchUpWithBase(): Promise<void> {
+    const base = await this.resolveBaseRef();
+    try {
+      const { stdout: behind } = await this.execGit(["rev-list", "--count", `${this.auditBranch}..${base}`]);
+      if (parseInt(behind.trim(), 10) === 0) return;
+      await this.execGit(["merge-base", "--is-ancestor", this.auditBranch, base]);
+      const { stdout: sha } = await this.execGit(["rev-parse", `${base}^{commit}`]);
+      await this.execGit(["update-ref", `refs/heads/${this.auditBranch}`, sha.trim()]);
+      logger.info({ branch: this.auditBranch, base, commits: behind.trim() }, "The audit branch was merged: moved forward to the base branch");
+    } catch {
+      // It has commits the base does not: it goes on from where it is
+    }
   }
 
   /**
@@ -345,10 +378,34 @@ export class GitManager {
       this.auditBranch
     ]);
 
+    const { stdout: start } = await this.execGit(["rev-parse", "HEAD"], taskWorktreePath);
+    this.startCommits.set(taskWorktreePath, start.trim());
+
     // Symlink dependency directories from repoRoot if they exist
     this.linkDependencyDirectories(taskWorktreePath);
 
     return taskWorktreePath;
+  }
+
+  /**
+   * Agents are told not to commit, and now and then they do it anyway. Their commits are turned back
+   * into plain changes, so that the work is verified and committed like any other instead of being
+   * taken for "nothing changed" and lost. Returns the number of commits undone.
+   */
+  public async foldAgentCommits(worktreePath: string): Promise<number> {
+    const start = this.startCommits.get(worktreePath);
+    if (!start) return 0;
+    const { stdout: head } = await this.execGit(["rev-parse", "HEAD"], worktreePath);
+    if (head.trim() === start) return 0;
+    try {
+      await this.execGit(["merge-base", "--is-ancestor", start, "HEAD"], worktreePath);
+    } catch {
+      throw new Error("The agent moved the worktree to another commit: its changes cannot be told apart");
+    }
+    const { stdout: count } = await this.execGit(["rev-list", "--count", `${start}..HEAD`], worktreePath);
+    await this.execGit(["reset", "--soft", start], worktreePath);
+    logger.warn({ worktreePath, commits: count.trim() }, "The agent committed by itself: its commits were turned back into changes to verify");
+    return parseInt(count.trim(), 10);
   }
 
   /**

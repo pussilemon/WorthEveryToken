@@ -7,10 +7,8 @@ import { writeFileAtomic } from "../utils/fs.js";
 
 export interface ReportData {
   auditBranch: string;
-  durationMs: number;
-  stopReason: string;
+  /** `last_wave` tells how the last wave ended */
   backlog: Backlog;
-  totalCostUsd?: number;
   provider?: string;
   /** What is remembered of this and earlier cycles (saveReport reads it from the output directory) */
   memory?: Memory;
@@ -28,8 +26,8 @@ const IMPACT_ORDER: Record<Suggestion["impact"], number> = { high: 0, medium: 1,
 
 export class Reporter {
   public static generateMarkdown(data: ReportData): string {
-    const { auditBranch, durationMs, stopReason, backlog, totalCostUsd, provider } = data;
-    const durationMin = (durationMs / 60000).toFixed(1);
+    const { auditBranch, backlog, provider } = data;
+    const totalCostUsd = backlog.tasks.reduce((sum, t) => sum + (t.metrics?.estimated_cost_usd ?? 0), backlog.audit_cost_usd ?? 0);
 
     const completed = backlog.tasks.filter((t) => t.status === "completed");
     const failed = backlog.tasks.filter((t) => t.status === "failed");
@@ -50,15 +48,17 @@ export class Reporter {
     md += `## 1. Executive Summary\n\n`;
     md += `- **Audit Branch:** \`${auditBranch}\` (started from \`${backlog.base_branch}\`)\n`;
     if (provider) md += `- **Provider:** ${provider}\n`;
-    md += `- **Last Wave Duration:** ${durationMin} minutes\n`;
-    md += `- **Termination Reason:** **${stopReason}**\n`;
+    if (backlog.last_wave) {
+      md += `- **Last Wave Duration:** ${(backlog.last_wave.duration_ms / 60_000).toFixed(1)} minutes\n`;
+      md += `- **Termination Reason:** **${backlog.last_wave.stop_reason}**\n`;
+    }
     md += `- **Audit Passes:** ${backlog.audit_passes ?? 0}${lensNames.length > 0 ? ` (${[...new Set(lensNames)].join(" · ")})` : ""}\n`;
     md += `- **Completed Tasks:** ${completed.length} / ${backlog.tasks.length}\n`;
     md += `- **Failed Tasks:** ${failed.length}\n`;
     md += `- **Skipped Tasks:** ${skipped.length}\n`;
     md += `- **Pending Tasks:** ${pending.length}\n`;
     md += `- **Suggestions For Your Review:** ${suggestions.length}${stillOpen.length > 0 ? ` (plus ${stillOpen.length} still open from earlier cycles)` : ""}\n`;
-    if (totalCostUsd !== undefined) {
+    if (totalCostUsd > 0) {
       md += `- **Estimated Cost:** $${totalCostUsd.toFixed(2)} USD (notional API price of the work; a subscription is not billed for it)\n`;
     }
     md += `\n`;

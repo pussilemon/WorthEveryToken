@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   MAX_ARGV_PROMPT_BYTES,
+  TextCollector,
   buildDeadlineExpiredResult,
   extractBalancedJson,
   extractRateLimitInfo,
@@ -33,6 +34,31 @@ describe("completion protocol", () => {
     expect(parseExitSignal('<WET_EXIT_SIGNAL status="BLOCKED"/>')).toEqual({ status: "BLOCKED", reason: "Unspecified reason" });
     expect(parseExitSignal("I am done").status).toBeNull();
     expect(parseExitSignal("").status).toBeNull();
+  });
+
+  it("keeps a reason with quotes and apostrophes, and believes the last verdict", () => {
+    expect(parseExitSignal('<WET_EXIT_SIGNAL status="BLOCKED" reason="the file doesn\'t exist"/>')).toEqual({
+      status: "BLOCKED",
+      reason: "the file doesn't exist"
+    });
+    expect(parseExitSignal('<WET_EXIT_SIGNAL status="BLOCKED" reason="the "legacy" flag is gone"/>').reason).toBe('the "legacy" flag is gone');
+    // The marker quoted while reasoning is not the verdict
+    expect(parseExitSignal(`I will end with ${DONE} if it works.\nIt cannot work.\n<WET_EXIT_SIGNAL status="BLOCKED" reason="no database"/>`)).toEqual({
+      status: "BLOCKED",
+      reason: "no database"
+    });
+    // A CLI that echoes its prompt repeats the example of the prompt
+    expect(parseExitSignal(`${DONE}\n<WET_EXIT_SIGNAL status="BLOCKED" reason="concise explanation"/>`)).toEqual({ status: "DONE" });
+    expect(parseExitSignal('<WET_EXIT_SIGNAL status="BLOCKED" reason="..."/>')).toEqual({ status: null });
+  });
+
+  it("puts together the characters that two chunks of output split", () => {
+    const seen: string[] = [];
+    const collector = new TextCollector((text) => seen.push(text));
+    const bytes = Buffer.from("perché 🙂 no");
+    for (const byte of bytes) collector.add(Buffer.from([byte]));
+    expect(collector.text).toBe("perché 🙂 no");
+    expect(seen.join("")).toBe("perché 🙂 no");
   });
 
   it("reads the digest and rejects malformed ones", () => {

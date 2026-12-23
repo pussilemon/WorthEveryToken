@@ -10,7 +10,8 @@ import {
   buildDeadlineExpiredResult,
   finalizeAdapterExecution,
   writeTranscript,
-  formatTimeLimit
+  formatTimeLimit,
+  TextCollector
 } from "./agent-adapter.js";
 import {
   buildSnapshot,
@@ -213,8 +214,8 @@ export class ClaudeAdapter implements AgentAdapter {
       return buildDeadlineExpiredResult();
     }
 
-    let fullOutput = "";
-    let fullStderr = "";
+    const stdout = new TextCollector(options.onChunk);
+    const stderr = new TextCollector();
     let exitCode: number | null | undefined;
     let errMessage: string | undefined;
     let timedOut = false;
@@ -228,14 +229,8 @@ export class ClaudeAdapter implements AgentAdapter {
         env: { ...process.env, CI: "1" }
       });
 
-      subprocess.stdout?.on("data", (chunk: Buffer) => {
-        const str = chunk.toString();
-        fullOutput += str;
-        options.onChunk?.(str);
-      });
-      subprocess.stderr?.on("data", (chunk: Buffer) => {
-        fullStderr += chunk.toString();
-      });
+      subprocess.stdout?.on("data", stdout.add);
+      subprocess.stderr?.on("data", stderr.add);
 
       const result = await subprocess;
       exitCode = result.exitCode;
@@ -247,6 +242,8 @@ export class ClaudeAdapter implements AgentAdapter {
         : err?.shortMessage || err?.message || String(err);
     }
 
+    const fullOutput = stdout.text;
+    const fullStderr = stderr.text;
     writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
 
     const durationMs = Date.now() - startTime;

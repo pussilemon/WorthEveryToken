@@ -10,7 +10,9 @@ import {
 import type { ActiveProject } from "../config/schema.js";
 import { getAdapter } from "../adapters/registry.js";
 import { CalibrationEngine } from "./calibration-engine.js";
-import { assessSchedule, toLastKnownUsage, updatePassiveCalibration } from "./planning.js";
+import { assessSchedule, cycleStartOf, toLastKnownUsage, updatePassiveCalibration, waveModel } from "./planning.js";
+import { poolForModel } from "./quota-topology.js";
+import { retireFinishedBacklog } from "../core/cycle.js";
 import { createWaveGuards } from "./wave-guards.js";
 import { CycleGuard } from "./cycle-guard.js";
 import { checkUserActivity } from "./activity-guard.js";
@@ -136,6 +138,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
   }
   updateMachineState((s) => {
     s.activeRunPid = process.pid;
+    s.activeRunRepo = s.activeProject?.repoPath ?? null;
   });
 
   const repoPath = project.repoPath;
@@ -199,7 +202,17 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
           breakerTrips: 0,
           lastRunError: null
         }) ?? project;
+    } else if (project.startOver) {
+      const archived = archiveBacklog(project.repoPath);
+      logger.info({ project: project.repoName, archived }, "Starting this repository's cycle over, as asked");
+    } else if (!project.lockedCycleResetAt) {
+      // Just armed: the backlog on disk may be what is left of an earlier time it was
+      retireFinishedBacklog(project.repoPath, {
+        maxAuditPasses: globalConfig.execution.max_audit_passes_per_cycle,
+        cycleStart: cycleStartOf(assessment)
+      });
     }
+    if (project.startOver) project = update({ startOver: false }) ?? project;
 
     let lockedResetAt = project.lockedCycleResetAt ? new Date(project.lockedCycleResetAt) : null;
     if (assessment.cycleResetAt) {
@@ -321,7 +334,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       activityGuard: !options.ignoreActivity,
       initialUsage: usage,
       initialBuckets: assessment.buckets,
-      selectedModel: plan.selectedModel,
+      selectedModel: waveModel(globalConfig, plan),
       hardStopAt: plan.hardStopAt,
       lockedCycleResetAt: lockedResetAt,
       cyclePeakUsedPct: peakUsedPct,
@@ -334,7 +347,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       const orchestrator = new Orchestrator(projectConfig, adapter, globalConfig);
       waveResult = await orchestrator.runWave({
         hardStopAt: plan.hardStopAt,
-        selectedModel: plan.selectedModel ?? undefined,
+        selectedModel: waveModel(globalConfig, plan),
         onBeforeTaskCheck: guards.onBeforeTaskCheck,
         onUsageObserved: guards.onUsageObserved
       });
@@ -372,9 +385,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
     if (productive) fields.breakerTrips = 0;
 
     // How fast the agent really burned its pool: the planner needs more hours when it is slower than the windows allow
-    const selectedPool = plan.selectedModel
-      ? topology.pools?.find((pool) => pool.model?.toLowerCase() === plan.selectedModel!.toLowerCase())
-      : undefined;
+    const selectedPool = poolForModel(topology, plan.selectedModel);
     const poolUsedBefore = (selectedPool?.primary ?? topology.primaryBucket)?.usedPct ?? null;
     if (topology.type !== "SINGLE_CYCLE_CAP" && poolUsedBefore !== null && live.primaryUsedPct !== null) {
       calibrationEngine.recordHourlyBurn({
@@ -456,6 +467,19 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
         // COMPLETED, TARGET_REACHED, RATE_LIMITED_WEEKLY, HARD_STOP_REACHED, EARLY_RESET_DETECTED:
         // nothing more to do in this cycle. The next cycle re-arms the project by itself.
         Object.assign(fields, { status: "completed_cycle", nextWakeAt: undatedStandBy });
+        if (waveResult.outcome === "TARGET_REACHED" || waveResult.outcome === "RATE_LIMITED_WEEKLY") {
+          // One quota per model group: with this one spent, the next check goes on with another that has a wave to run
+          const next = assessSchedule({
+            globalConfig,
+            usage: { ...usage, buckets: guards.buckets() },
+            calibration: calibrationEngine
+          }).plan;
+          const hasWork = next.action === "START_WAVE_NOW" || next.action === "WAIT_UNTIL_START" || next.action === "WAIT_WINDOW_UNLOCK";
+          if (hasWork && next.selectedModel && next.selectedModel !== plan.selectedModel) {
+            logger.info({ spent: plan.selectedModel, next: next.selectedModel }, "This model group is spent: going on with the next one");
+            Object.assign(fields, { status: "armed", nextWakeAt: next.nextWakeAt ? next.nextWakeAt.toISOString() : null });
+          }
+        }
     }
 
     update({ ...fields, lastOutcome: describeResult(waveResult) });

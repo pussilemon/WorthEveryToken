@@ -190,6 +190,32 @@ export function classifyTopology(buckets: QuotaBucket[]): QuotaTopology {
   };
 }
 
+/**
+ * The pool a model draws from: the pool of that name, or the one whose family (or group label, as in
+ * "Claude and GPT models") the model's name contains. Null when it cannot be told.
+ */
+export function poolForModel(topology: QuotaTopology, model: string | null | undefined): QuotaPool | null {
+  if (!model || model === "auto") return null;
+  const name = model.toLowerCase();
+  const pools = (topology.pools ?? []).filter((pool) => pool.model);
+  const exact = pools.find((pool) => pool.model!.toLowerCase() === name);
+  if (exact) return exact;
+  const familyLength = (pool: QuotaPool): number => {
+    const label = (pool.primary?.group ?? pool.subWindow?.group ?? "").toLowerCase().split(/[^a-z0-9.]+/);
+    const families = [pool.model!.toLowerCase(), ...label.filter((word) => word.length >= 3 && !["and", "model", "models"].includes(word))];
+    return Math.max(0, ...families.filter((family) => name.includes(family)).map((family) => family.length));
+  };
+  const [best] = pools.map((pool) => ({ pool, length: familyLength(pool) })).sort((a, b) => b.length - a.length);
+  return best && best.length > 0 ? best.pool : null;
+}
+
+/** With a model chosen by hand only the pool that pays for it counts: the others are left to the user. */
+export function restrictToModel(topology: QuotaTopology, model: string | null | undefined): QuotaTopology {
+  if (topology.type !== "MULTI_BUCKET_CASCADE") return topology;
+  const pool = poolForModel(topology, model);
+  return pool ? { ...topology, pools: [pool], primaryBucket: pool.primary, subWindowBucket: pool.subWindow } : topology;
+}
+
 export function getPrimaryRemainingPct(topology: QuotaTopology, targetBurn = 99): number {
   if (topology.primaryBucket) {
     return Math.max(0, targetBurn - topology.primaryBucket.usedPct);

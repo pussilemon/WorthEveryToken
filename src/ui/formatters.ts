@@ -135,7 +135,10 @@ export function formatHeaderBanner(options: {
   }
 
   if (options.plan) {
-    if (options.plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
+    if (options.plan.action === "FAIL_CLOSED_UNKNOWN_RESET" && options.plan.untouched) {
+      lines.push(`  ${pc.bold("Schedule:")}    ${pc.cyan("Not used since its reset: the clock starts at the first use")}`);
+      lines.push(`              ${pc.dim("Nothing expires until then; wet plans as soon as you use it")}`);
+    } else if (options.plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
       lines.push(
         `  ${pc.bold("Schedule:")}    ${pc.red("Fail-closed: the reset time is unknown, no tokens will be burned")}`
       );
@@ -261,6 +264,7 @@ export function formatWorkHoursPreview(hours: WorkHours): string {
 
 /** What wet would do with the quota left, in a few short lines (the preview of the setup). */
 export function formatPlanPreview(plan: WavePlan): string {
+  if (plan.untouched) return "This quota has not been used since its reset: its clock starts at the\nfirst use, and wet plans from there. Nothing expires until then.";
   if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") return "The reset time is unknown: nothing would run until it is known.";
   if (plan.action === "QUOTA_ALREADY_BURNED" || plan.action === "STOP_BEFORE_RESET") {
     return "Nothing is left to use in this cycle: these hours apply from the next one.";

@@ -108,7 +108,7 @@ describe("audit answer parsing", () => {
     const parsed = parseAuditOutput(
       auditAnswer({
         tasks: [
-          rawTask("Rewrite the whole CLI", ["src/cli.ts"], { estimated_complexity: "large", severity: "high" }),
+          rawTask("Rewrite the whole CLI", ["src/cli.ts"], { estimated_complexity: "large", severity: "critical" }),
           rawTask("Make onboarding friendlier", [], { category: "ui_ux" }),
           rawTask("Escape the repo", ["../../etc/passwd", "/etc/shadow"]),
           rawTask("Real fix", ["src/a.ts"])

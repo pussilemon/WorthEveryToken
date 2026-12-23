@@ -10,7 +10,8 @@ import {
   buildDeadlineExpiredResult,
   finalizeAdapterExecution,
   fitPromptToArgv,
-  writeTranscript
+  writeTranscript,
+  TextCollector
 } from "./agent-adapter.js";
 import { buildSnapshot, parseAgyUsageJson } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
@@ -444,8 +445,8 @@ export class AgyAdapter implements AgentAdapter {
       return this.executeWithPty(args, env, options, wallClockSec, finish);
     }
 
-    let stdout = "";
-    let stderr = "";
+    const stdout = new TextCollector(options.onChunk);
+    const stderr = new TextCollector();
     try {
       const subprocess = execa(this.binary, args, {
         cwd: options.cwd,
@@ -455,21 +456,15 @@ export class AgyAdapter implements AgentAdapter {
         // Give agy's own --print-timeout a chance to end the turn cleanly first
         timeout: timeoutCheck.timeoutMs + Math.min(15_000, Math.round(timeoutCheck.timeoutMs * 0.1))
       });
-      subprocess.stdout?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        stdout += text;
-        options.onChunk?.(text);
-      });
-      subprocess.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString();
-      });
+      subprocess.stdout?.on("data", stdout.add);
+      subprocess.stderr?.on("data", stderr.add);
       const { exitCode } = await subprocess;
-      return finish(stdout, stderr, exitCode);
+      return finish(stdout.text, stderr.text, exitCode);
     } catch (err: any) {
       const message = err?.timedOut
         ? `Agy process exceeded wall-clock timeout of ${wallClockSec}s`
         : err?.shortMessage || err?.message || String(err);
-      return finish(stdout, stderr, err?.exitCode ?? 1, message);
+      return finish(stdout.text, stderr.text, err?.exitCode ?? 1, message);
     }
   }
 

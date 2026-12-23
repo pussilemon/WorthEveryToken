@@ -8,6 +8,7 @@ import {
 } from "../config/schema.js";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { getZonedDateParts, zonedWallTimeToUtc } from "../utils/time.js";
 import { logger } from "../utils/logger.js";
 
@@ -127,18 +128,42 @@ export function extractTextFromClaudeStream(rawOutput: string): { text: string; 
   return { text: finalText, costUsd };
 }
 
+/** The reasons shown as examples in the prompts: a CLI that echoes its prompt has not said them itself. */
+const EXAMPLE_REASONS = new Set(["concise explanation", "..."]);
+
+/**
+ * The verdict of an agent's answer. An answer ends with its verdict: when the marker appears more
+ * than once (quoted while reasoning, for instance) the last one counts. The reason is free text and
+ * may contain quotes and apostrophes ("the file doesn't exist"): it ends where the tag ends.
+ */
 export function parseExitSignal(output: string): { status: "DONE" | "BLOCKED" | null; reason?: string } {
-  const doneMatch = output.match(/<WET_EXIT_SIGNAL\s+status=["']DONE["']\s*\/?>/i);
-  if (doneMatch) {
-    return { status: "DONE" };
+  const markers = [...output.matchAll(/<WET_EXIT_SIGNAL\s+status=["'](DONE|BLOCKED)["']/gi)];
+  for (const marker of markers.reverse()) {
+    if (marker[1]!.toUpperCase() === "DONE") return { status: "DONE" };
+    const rest = output.slice(marker.index + marker[0].length, marker.index + marker[0].length + 4000);
+    const reason = rest.match(/^\s*reason=(["'])([\s\S]*?)\1\s*\/?>/i)?.[2]?.trim();
+    if (reason !== undefined && EXAMPLE_REASONS.has(reason)) continue;
+    return { status: "BLOCKED", reason: reason || "Unspecified reason" };
   }
-
-  const blockedMatch = output.match(/<WET_EXIT_SIGNAL\s+status=["']BLOCKED["'](?:\s+reason=["']([^"']*)["'])?\s*\/?>/i);
-  if (blockedMatch) {
-    return { status: "BLOCKED", reason: blockedMatch[1] ?? "Unspecified reason" };
-  }
-
   return { status: null };
+}
+
+/**
+ * Collects the output of a process as text. A character of several bytes ("è", an emoji) may be split
+ * between two chunks: decoding each chunk on its own would break it.
+ */
+export class TextCollector {
+  public text = "";
+  private readonly decoder = new StringDecoder("utf8");
+
+  constructor(private readonly onText?: (text: string) => void) {}
+
+  public readonly add = (chunk: Buffer): void => {
+    const text = this.decoder.write(chunk);
+    if (text.length === 0) return;
+    this.text += text;
+    this.onText?.(text);
+  };
 }
 
 /**

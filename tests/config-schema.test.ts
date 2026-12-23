@@ -193,7 +193,7 @@ describe("backlog schema", () => {
 
 describe("machine state schema", () => {
   it("defaults to an idle machine and accepts every project status", () => {
-    expect(MachineStateSchema.parse({})).toEqual({ activeProject: null, activeRunPid: null, lastKnownUsage: null, calibrationRefs: {} });
+    expect(MachineStateSchema.parse({})).toEqual({ activeProject: null, activeRunPid: null, activeRunRepo: null, lastKnownUsage: null, calibrationRefs: {} });
     const project = ActiveProjectSchema.parse({ repoPath: "/r", repoName: "r", armedAt: "2026-12-07T08:00:00.000Z", status: "cooling_down" });
     expect(project).toMatchObject({ breakerTrips: 0, lastOutcome: null, lastTickAt: null, auditPassCount: 0, nextWakeAt: null });
     expect(ActiveProjectSchema.safeParse({ ...project, status: "sleeping" }).success).toBe(false);

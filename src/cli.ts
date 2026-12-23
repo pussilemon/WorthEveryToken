@@ -74,10 +74,7 @@ function parseNonNegativeFloat(val: string): number {
   return n;
 }
 
-async function withRunLock<T>(enabled: boolean, fn: () => Promise<T>): Promise<T> {
-  if (!enabled) {
-    return fn();
-  }
+async function withRunLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
   const lock = tryAcquireRunLock(process.pid);
   if (!lock.acquired) {
     console.error(`Another WorthEveryToken run is active (PID ${lock.holderPid ?? "unknown"}). Aborting.`);
@@ -85,6 +82,7 @@ async function withRunLock<T>(enabled: boolean, fn: () => Promise<T>): Promise<T
   }
   updateMachineState((s) => {
     s.activeRunPid = process.pid;
+    s.activeRunRepo = repoRoot;
   });
   try {
     return await fn();
@@ -306,7 +304,10 @@ if (process.argv.length <= 2) {
             : "• Speed of the agent: not measured yet (assumed to fill each window)"
         );
         console.log(`• Model: ${plan.selectedModel ?? topModel.model}${topModel.effort ? ` (effort: ${topModel.effort})` : ""}`);
-        if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
+        if (plan.untouched) {
+          console.log(`\n${plan.summary}.`);
+          console.log("Nothing expires until then: an unused quota has no reset to lose it at.\n");
+        } else if (plan.action === "FAIL_CLOSED_UNKNOWN_RESET") {
           console.log(`\n⚠️  FAIL-CLOSED ACTIVE: ${plan.summary}`);
           console.log("   No tokens will be burned until the reset timestamp is authoritatively known.");
           console.log("   Run 'wet' → Settings → Configure manual weekly reset fallback to confirm your reset day.\n");
@@ -407,7 +408,7 @@ if (process.argv.length <= 2) {
       narrate(opts.verbose);
       try {
         const root = requireRepoRoot();
-        await withRunLock(true, async () => {
+        await withRunLock(root, async () => {
           const config = loadConfig(root);
           const globalConfig = loadGlobalConfig();
           const adapter = getAdapter(globalConfig.provider, globalConfig, config);
@@ -457,7 +458,7 @@ if (process.argv.length <= 2) {
       if (!opts.dryRun || opts.verbose) narrate(opts.verbose);
       try {
         const root = requireRepoRoot();
-        await withRunLock(!opts.dryRun, async () => {
+        const session = async (): Promise<void> => {
           ensureWetIgnored(root);
           const result = await runManualSession(root, {
             dryRun: opts.dryRun,
@@ -477,7 +478,8 @@ if (process.argv.length <= 2) {
             return;
           }
           printWaveSummary(result, root);
-        });
+        };
+        await (opts.dryRun ? session() : withRunLock(root, session));
       } catch (err: any) {
         console.error("Execution error:", err.message);
         process.exit(1);
@@ -574,20 +576,18 @@ if (process.argv.length <= 2) {
       const tasksPath = path.join(wetDir, "tasks.json");
       const backlog = loadBacklog(tasksPath);
       if (!backlog) {
-        console.error(`No backlog found at ${tasksPath}`);
-        process.exit(1);
+        // Between two cycles there is no backlog, but the report of the last one is still there
+        const latest = Reporter.findLatestReport(wetDir);
+        if (!latest) {
+          console.error(`No backlog and no report found in ${wetDir}`);
+          process.exit(1);
+        }
+        console.log(`✓ Report of the last cycle: ${latest}\n`);
+        console.log(fs.readFileSync(latest, "utf-8"));
+        return;
       }
 
-      const reportPath = Reporter.saveReport(
-        {
-          auditBranch: backlog.audit_branch,
-          durationMs: 0,
-          stopReason: "Manual report request",
-          backlog,
-          provider: loadGlobalConfig().provider
-        },
-        wetDir
-      );
+      const reportPath = Reporter.saveReport({ auditBranch: backlog.audit_branch, backlog, provider: loadGlobalConfig().provider }, wetDir);
 
       console.log(`✓ Report generated: ${reportPath}`);
       const content = fs.readFileSync(reportPath, "utf-8");
@@ -678,7 +678,8 @@ if (process.argv.length <= 2) {
         worktreeDir: config.project.worktree_dir
       });
 
-      await gitManager.cleanupAll();
+      // A running wave is working in those very worktrees
+      await withRunLock(root, () => gitManager.cleanupAll());
       console.log("✓ Successfully cleaned up worktrees and temporary branches.");
     });
 

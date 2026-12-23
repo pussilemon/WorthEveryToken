@@ -3,10 +3,13 @@ import {
   classifyTopology,
   getPrimaryRemainingPct,
   synthesizeFallbackBuckets,
-  calculateNextFallbackReset
+  calculateNextFallbackReset,
+  poolForModel,
+  restrictToModel
 } from "../src/scheduler/quota-topology.js";
 import { computeExecutionPlan } from "../src/scheduler/wave-planner.js";
 import { GlobalConfigSchema, WorkHoursSchema, type QuotaBucket } from "../src/config/schema.js";
+import { agyBuckets, bucket } from "./helpers.js";
 
 describe("QuotaTopology Engine", () => {
   describe("classifyTopology", () => {
@@ -474,6 +477,29 @@ describe("QuotaTopology Engine", () => {
       ]);
       expect(topo.type).toBe("MULTI_BUCKET_CASCADE");
       expect(topo.modelBuckets[0]?.model).toBe("gemini-4-hydrogen-xhigh");
+    });
+  });
+
+  describe("the pool of a model", () => {
+    const topology = classifyTopology(agyBuckets({ gemini: 40, claude: 10 }));
+    const idOf = (model: string | null) => poolForModel(topology, model)?.primary?.id ?? null;
+
+    it("finds it by exact name, by family and by the label of the group", () => {
+      expect(idOf("gemini")).toBe("gemini-weekly");
+      expect(idOf("gemini-4-neon-xhigh")).toBe("gemini-weekly");
+      expect(idOf("claude-opus-5-5-high")).toBe("3p-weekly");
+      expect(idOf("GPT-6-codex")).toBe("3p-weekly");
+      expect(idOf("llama-5")).toBeNull();
+      expect(idOf("auto")).toBeNull();
+      expect(idOf(null)).toBeNull();
+    });
+
+    it("leaves the other pools out once a model was chosen by hand", () => {
+      expect(restrictToModel(topology, "claude-opus-5-5-high").pools?.map((p) => p.primary?.id)).toEqual(["3p-weekly"]);
+      expect(restrictToModel(topology, "auto")).toBe(topology);
+      expect(restrictToModel(topology, "llama-5")).toBe(topology);
+      const single = classifyTopology([bucket({ id: "weekly_all", usedPct: 1, resetAt: new Date(Date.now() + 1e8).toISOString() })]);
+      expect(restrictToModel(single, "opus")).toBe(single);
     });
   });
 });

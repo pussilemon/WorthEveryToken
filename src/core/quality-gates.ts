@@ -19,6 +19,8 @@ export interface AutoRepairOutcome {
   rateLimited?: boolean;
   rateLimitType?: "5h" | "weekly";
   rateLimitReset?: string;
+  /** Notional cost of the repair sessions, when the provider reports it */
+  costUsd?: number;
 }
 
 const MAX_REPAIR_DIFF_CHARS = 24_000;
@@ -165,6 +167,7 @@ export class QualityGatesRunner {
     }
 
     let attempt = 0;
+    let costUsd = 0;
     while (!gateResult.passed && attempt < maxRetries) {
       attempt++;
       task.retries = attempt;
@@ -190,7 +193,7 @@ export class QualityGatesRunner {
 
       if (deadlineAt && deadlineAt.getTime() - Date.now() < 60_000) {
         task.failure_reason = `Quality gate '${gateResult.failedGate?.name}' failed and no time is left before the hard stop to repair it`;
-        return { passed: false };
+        return { passed: false, costUsd };
       }
 
       const repairResult = await adapter.runRepair(repairPrompt, worktreePath, {
@@ -205,32 +208,35 @@ export class QualityGatesRunner {
         logFile: runOptions.logDir ? path.join(runOptions.logDir, `${task.id}-repair-${attempt}.log`) : undefined
       });
 
+      costUsd += repairResult.metrics?.estimatedCostUsd ?? 0;
+
       if (repairResult.status === "RATE_LIMITED") {
         logger.warn({ taskId: task.id }, "Repair session hit rate limit");
         return {
           passed: false,
           rateLimited: true,
           rateLimitType: repairResult.rateLimitType ?? "5h",
-          rateLimitReset: repairResult.rateLimitReset
+          rateLimitReset: repairResult.rateLimitReset,
+          costUsd
         };
       }
 
       if (repairResult.status === "BLOCKED") {
         logger.warn({ taskId: task.id, reason: repairResult.blockedReason }, "Repair session reported BLOCKED");
         task.failure_reason = `Blocked during repair: ${repairResult.blockedReason}`;
-        return { passed: false };
+        return { passed: false, costUsd };
       }
 
       // Re-run gates after repair attempt
       gateResult = await this.runAllGates(worktreePath);
       if (gateResult.passed) {
         logger.info({ taskId: task.id, attempt }, "Quality gates passed after repair!");
-        return { passed: true };
+        return { passed: true, costUsd };
       }
     }
 
     task.failure_reason = `Quality gate '${gateResult.failedGate?.name}' failed after ${attempt} repair attempt(s): ${summarizeGateOutput(gateResult.errorOutput ?? "")}`;
-    return { passed: false };
+    return { passed: false, costUsd };
   }
 
   public async runAutoRepairLoop(

@@ -23,6 +23,18 @@ import { WorkHoursSchema } from "../src/config/schema.js";
 import fs from "node:fs";
 
 describe("UI Formatters", () => {
+  it("does not raise an alarm for a quota that was simply not used yet", () => {
+    const plan: WavePlan = {
+      action: "FAIL_CLOSED_UNKNOWN_RESET", untouched: true, wavesNeeded: 0, remainingPct: 0, plannedStartAt: new Date(), hardStopAt: new Date(),
+      nextWakeAt: null, waveIndex: 0, timeline: [], summary: "This quota has not been used since its last reset"
+    };
+    const banner = formatHeaderBanner({ provider: "agy", model: "gemini", plan });
+    expect(banner).toContain("Not used since its reset: the clock starts at the first use");
+    expect(banner).not.toContain("Fail-closed");
+    expect(formatPlanPreview(plan)).toContain("Nothing expires until then.");
+    expect(formatHeaderBanner({ provider: "agy", model: "gemini", plan: { ...plan, untouched: false } })).toContain("Fail-closed");
+  });
+
   it("formats all quota topology labels cleanly", () => {
     expect(formatTopologyLabel("TWO_TIER_WINDOW")).toContain("2-Tier Window");
     expect(formatTopologyLabel("SINGLE_CYCLE_CAP")).toContain("Single-Cycle Cap");

@@ -9,7 +9,7 @@ import type {
 } from "../config/schema.js";
 import { buildSnapshot } from "../adapters/usage-parsers.js";
 import { CalibrationEngine } from "./calibration-engine.js";
-import { classifyTopology, synthesizeFallbackBuckets, type QuotaTopology } from "./quota-topology.js";
+import { classifyTopology, restrictToModel, synthesizeFallbackBuckets, type QuotaTopology } from "./quota-topology.js";
 import { computeExecutionPlan, type PlanCalibration, type WavePlan, type WavePlannerConfig } from "./wave-planner.js";
 
 /** Where the quota figures used for planning come from. */
@@ -47,6 +47,17 @@ export function plannerConfigFrom(globalConfig: WetGlobalConfig): Partial<WavePl
     marginWindows: globalConfig.schedule.margin_windows,
     timezone: globalConfig.schedule.timezone
   };
+}
+
+/** The model a wave runs with: the one chosen by hand, otherwise the pool the plan picked. */
+export function waveModel(globalConfig: WetGlobalConfig, plan: WavePlan): string | undefined {
+  return globalConfig.model_override !== "auto" ? globalConfig.model_override : (plan.selectedModel ?? undefined);
+}
+
+/** When the current quota cycle began, as far as the provider's figures tell. */
+export function cycleStartOf(assessment: Pick<ScheduleAssessment, "cycleBucket">): Date | null {
+  const bucket = assessment.cycleBucket;
+  return bucket?.resetAt ? new Date(Date.parse(bucket.resetAt) - bucket.durationHours * 3600_000) : null;
 }
 
 export function toLastKnownUsage(usage: UsageSnapshot): LastKnownUsage {
@@ -136,7 +147,7 @@ export function assessSchedule(params: {
     if (buckets.length > 0) bucketsOrigin = "manual_schedule";
   }
 
-  const topology = classifyTopology(buckets);
+  const topology = restrictToModel(classifyTopology(buckets), globalConfig.model_override);
   const tier = globalConfig.subscription_tier !== "auto" ? globalConfig.subscription_tier : (usage.plan ?? "auto");
   const toPlan = (rate: ReturnType<CalibrationEngine["getRateForProvider"]>): PlanCalibration => ({
     primaryPctPerSubWindow: rate.rate,

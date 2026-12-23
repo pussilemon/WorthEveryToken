@@ -35,6 +35,18 @@ describe("GlobalStore Single Active Project Enforcement", () => {
     }
   });
 
+  it("starts the cycle over only when the same repository is armed again by force", () => {
+    armProject(repoADir);
+    expect(loadMachineState().activeProject!.startOver).toBe(false);
+    armProject(repoADir);
+    expect(loadMachineState().activeProject!.startOver).toBe(false);
+    armProject(repoADir, { forceReplace: true });
+    expect(loadMachineState().activeProject!.startOver).toBe(true);
+    // Another repository keeps the work it had
+    armProject(repoBDir, { forceReplace: true });
+    expect(loadMachineState().activeProject!.startOver).toBe(false);
+  });
+
   it("enforces a single active project on the machine and detects conflicts", () => {
     // 1. Arm Repo A
     const resA = armProject(repoADir);

@@ -9,7 +9,8 @@ import {
   finalizeAdapterExecution,
   fitPromptToArgv,
   writeTranscript,
-  formatTimeLimit
+  formatTimeLimit,
+  TextCollector
 } from "./agent-adapter.js";
 import { buildSnapshot } from "./usage-parsers.js";
 import type { WetGlobalConfig } from "../config/schema.js";
@@ -117,8 +118,8 @@ export class GeminiAdapter implements AgentAdapter {
       args.push("-m", options.model);
     }
 
-    let fullOutput = "";
-    let fullStderr = "";
+    const stdout = new TextCollector(options.onChunk);
+    const stderr = new TextCollector(options.onChunk);
 
     const timeoutCheck = resolveEffectiveTimeoutMs(options.timeoutSec ?? this.timeoutSec, options.deadlineAt);
     if (timeoutCheck.expired) {
@@ -136,42 +137,33 @@ export class GeminiAdapter implements AgentAdapter {
         }
       });
 
-      subprocess.stdout?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        fullOutput += text;
-        options.onChunk?.(text);
-      });
-
-      subprocess.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        fullStderr += text;
-        options.onChunk?.(text);
-      });
+      subprocess.stdout?.on("data", stdout.add);
+      subprocess.stderr?.on("data", stderr.add);
 
       const { exitCode } = await subprocess;
       const durationMs = Date.now() - startTime;
-      const unwrapped = unwrapGeminiOutput(fullOutput);
-      writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
+      const unwrapped = unwrapGeminiOutput(stdout.text);
+      writeTranscript(options.logFile, `${stdout.text}\n--- stderr ---\n${stderr.text}`);
 
       return finalizeAdapterExecution({
         providerName: "Gemini CLI",
         exitCode,
         phase,
         output: unwrapped,
-        stderr: fullStderr,
+        stderr: stderr.text,
         durationMs,
         taskId: options.taskId
       });
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
-      const unwrapped = unwrapGeminiOutput(fullOutput);
-      writeTranscript(options.logFile, `${fullOutput}\n--- stderr ---\n${fullStderr}`);
+      const unwrapped = unwrapGeminiOutput(stdout.text);
+      writeTranscript(options.logFile, `${stdout.text}\n--- stderr ---\n${stderr.text}`);
       return finalizeAdapterExecution({
         providerName: "Gemini CLI",
         exitCode: err?.exitCode ?? 1,
         phase,
         output: unwrapped,
-        stderr: fullStderr,
+        stderr: stderr.text,
         errMessage: err?.timedOut
           ? `Gemini CLI exceeded the ${formatTimeLimit(timeoutCheck.timeoutMs)} time limit`
           : err?.shortMessage || err?.message || String(err),

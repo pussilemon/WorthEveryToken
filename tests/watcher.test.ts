@@ -11,12 +11,15 @@ import {
   releaseRunLock,
   updateActiveProject
 } from "../src/config/global-store.js";
-import { loadBacklog } from "../src/config/loader.js";
+import { getWetDir, loadBacklog, saveBacklog } from "../src/config/loader.js";
+import { runManualSession } from "../src/core/manual-run.js";
 import type { ActiveProject } from "../src/config/schema.js";
 import {
   fakeProviderConfig,
   git,
   initRepo,
+  makeBacklog,
+  makeTask,
   rawTask,
   readFakeState,
   removeDir,
@@ -483,6 +486,35 @@ describe("watcher tick", () => {
     },
     120_000
   );
+
+  it("does not end a new cycle on the finished backlog of an old one", async () => {
+    const tasksPath = path.join(getWetDir(repo), "tasks.json");
+    const archives = () => fs.readdirSync(getWetDir(repo)).filter((f) => f.startsWith("tasks-completed-"));
+    const old = new Date(Date.now() - 30 * 24 * HOUR).toISOString();
+    saveBacklog(tasksPath, makeBacklog([makeTask("T-007", ["src/util.js"])], { generated_at: old, audit_passes: 6, audit_branch: "ai-weekend-audit-20261101" }));
+    patchFake({ weeklyUsedPct: 92, burn: { weekly: 1, sub: 1 }, audits: [{ tasks: [] }, { tasks: [] }, { tasks: [] }] });
+
+    // Armed again after weeks: that backlog is set aside, and the task it still had is carried over
+    armProject(repo);
+    expect(await tick()).toMatchObject({ executed: true, action: "COMPLETED" });
+    expect(archives()).toHaveLength(1);
+    expect(backlog().audit_branch).not.toBe("ai-weekend-audit-20261101");
+    expect(backlog()).toMatchObject({ audit_passes: 3, tasks: [{ id: "T-007", status: "completed" }] });
+
+    // `wet arm --force` starts over in the middle of a cycle as well
+    armProject(repo, { forceReplace: true });
+    patchFake({ weeklyUsedPct: 10, weeklyResetAtMs: Date.now() + 100 * HOUR });
+    expect((await tick()).action).toBe("WAIT_UNTIL_START");
+    expect(archives()).toHaveLength(2);
+    expect(fs.existsSync(tasksPath)).toBe(false);
+    expect(project().startOver).toBe(false);
+
+    // A session asked for by hand works too, instead of saying that everything was done already
+    saveBacklog(tasksPath, makeBacklog([], { audit_passes: 6 }));
+    patchFake({ audits: [{ tasks: tasks(["Tidy app", "src/app.js"]) }], auditCalls: 0 });
+    expect(await runManualSession(repo, { maxAuditPasses: 1 })).toMatchObject({ tasksCompletedThisWave: 1, auditPassesThisWave: 1 });
+    expect(archives()).toHaveLength(3);
+  }, 60_000);
 
   it("records a wave that could not even start and retries later", async () => {
     const empty = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wet-watcher-empty-")));

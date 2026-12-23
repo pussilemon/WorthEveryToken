@@ -7,12 +7,13 @@ import {
   findCycleBucket,
   fromLastKnownUsage,
   toLastKnownUsage,
-  updatePassiveCalibration
+  updatePassiveCalibration,
+  waveModel
 } from "../src/scheduler/planning.js";
 import { CalibrationEngine } from "../src/scheduler/calibration-engine.js";
 import { classifyTopology } from "../src/scheduler/quota-topology.js";
 import { GlobalConfigSchema, MachineStateSchema, type CalibrationRef } from "../src/config/schema.js";
-import { bucket, twoTierBuckets, usageOf, removeDir } from "./helpers.js";
+import { agyBuckets, bucket, twoTierBuckets, usageOf, removeDir } from "./helpers.js";
 
 describe("schedule assessment", () => {
   let dir: string;
@@ -148,6 +149,33 @@ describe("schedule assessment", () => {
     ]);
     expect(findCycleBucket(topology)?.id).toBe("sonnet");
     expect(findCycleBucket(classifyTopology([]))).toBeNull();
+  });
+
+  it("plans on the quota of the model chosen in the settings, not on the best pool", () => {
+    const agy = (model_override: string) => GlobalConfigSchema.parse({ ...config, provider: "agy", model_override });
+    const usage = usageOf(agyBuckets({ gemini: 98.9, claude: 20 }, now), "agy");
+    const chosen = assessSchedule({ globalConfig: agy("claude-opus-5-5-high"), usage, now, calibration: engine });
+    expect(chosen.plan.action).toBe("START_WAVE_NOW");
+    expect(chosen.cycleUsedPct).toBe(20);
+    expect(waveModel(agy("claude-opus-5-5-high"), chosen.plan)).toBe("claude-opus-5-5-high");
+
+    // The pool of that model is spent: the other one is not used behind the user's back
+    const spent = usageOf(agyBuckets({ gemini: 10, claude: 99.5 }, now), "agy");
+    expect(assessSchedule({ globalConfig: agy("claude-opus-5-5-high"), usage: spent, now, calibration: engine }).plan.action).toBe("QUOTA_ALREADY_BURNED");
+    expect(assessSchedule({ globalConfig: agy("auto"), usage: spent, now, calibration: engine }).plan).toMatchObject({ action: "START_WAVE_NOW", selectedModel: "gemini" });
+  });
+
+  it("tells a quota never used since its reset from a reset it cannot read", () => {
+    const agy = GlobalConfigSchema.parse({ ...config, provider: "agy" });
+    const plan = (gemini: number | null, claude: number | null) =>
+      assessSchedule({ globalConfig: agy, usage: usageOf(agyBuckets({ gemini, claude }, now), "agy"), now, calibration: engine }).plan;
+    // The pool in use is spent, the other was never touched: the cycle is over, nothing is unknown
+    expect(plan(99.5, null)).toMatchObject({ action: "QUOTA_ALREADY_BURNED" });
+    expect(plan(99.5, null).summary).toContain("Claude and GPT models");
+    const untouched = plan(null, null);
+    expect(untouched).toMatchObject({ action: "FAIL_CLOSED_UNKNOWN_RESET", untouched: true });
+    expect(untouched.summary).toContain("has not been used since its last reset");
+    expect(plan(50, null)).toMatchObject({ selectedModel: "gemini" });
   });
 
   it("round-trips a snapshot through the stored form", () => {

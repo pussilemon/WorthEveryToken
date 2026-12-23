@@ -3,7 +3,8 @@ import { loadGlobalConfig, loadMachineState, updateMachineState } from "../confi
 import { getAdapter } from "../adapters/registry.js";
 import { Orchestrator, type WaveRunResult } from "./orchestrator.js";
 import { createWaveGuards } from "../scheduler/wave-guards.js";
-import { assessSchedule, toLastKnownUsage } from "../scheduler/planning.js";
+import { assessSchedule, cycleStartOf, toLastKnownUsage, waveModel } from "../scheduler/planning.js";
+import { retireFinishedBacklog } from "./cycle.js";
 import { logger } from "../utils/logger.js";
 
 export interface ManualRunOptions {
@@ -21,7 +22,9 @@ export interface ManualRunOptions {
  * The caller holds the run lock.
  */
 export async function runManualSession(repoRoot: string, options: ManualRunOptions = {}): Promise<WaveRunResult> {
-  const globalConfig = loadGlobalConfig();
+  const configured = loadGlobalConfig();
+  // A model named for this session counts like one chosen in the settings: it also decides which quota is watched
+  const globalConfig = options.model ? { ...configured, model_override: options.model } : configured;
   const config = loadConfig(repoRoot);
   const adapter = getAdapter(globalConfig.provider, globalConfig, config);
   const orchestrator = new Orchestrator(config, adapter, globalConfig);
@@ -40,7 +43,13 @@ export async function runManualSession(repoRoot: string, options: ManualRunOptio
     logger.warn({ note: usage.note }, "Quota could not be read: running without quota thresholds");
   }
 
-  const selectedModel = options.model ?? assessment.plan.selectedModel ?? undefined;
+  // Asked for by the user: with the backlog finished, a new one is started instead of doing nothing
+  retireFinishedBacklog(config.project.root, {
+    maxAuditPasses: globalConfig.execution.max_audit_passes_per_cycle,
+    cycleStart: cycleStartOf(assessment)
+  });
+
+  const selectedModel = waveModel(globalConfig, assessment.plan);
   const guards = createWaveGuards({
     adapter,
     globalConfig,

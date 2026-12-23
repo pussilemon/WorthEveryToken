@@ -76,7 +76,11 @@ export function describeNextSteps(params: {
   const waves = `${plan.wavesNeeded} wave${plan.wavesNeeded === 1 ? "" : "s"}`;
   switch (plan.action) {
     case "FAIL_CLOSED_UNKNOWN_RESET":
-      lines.push(pc.yellow("• It does not know when your quota resets, so it will not start.\n  Confirm the reset day: wet → Settings."));
+      lines.push(
+        plan.untouched
+          ? "• The quota has not been used since its reset: its clock starts at the\n  first use, and wet plans from there. Nothing expires until then."
+          : pc.yellow("• It does not know when your quota resets, so it will not start.\n  Confirm the reset day: wet → Settings.")
+      );
       break;
     case "WAIT_UNTIL_START":
       lines.push(`• First wave: ${formatWhen(plan.plannedStartAt)} (${waves} planned before the reset).`);
@@ -263,7 +267,9 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
   ];
 
   // Step 1: Choose single active provider
-  const defaultProvider = hasClaude ? "claude" : hasCodex ? "codex" : hasAgy ? "agy" : hasGemini ? "gemini" : "claude";
+  const globalConfig = loadGlobalConfig();
+  // Run again from Settings: the provider in use is where the choice starts from
+  const defaultProvider = hasGlobalConfig() ? globalConfig.provider : hasClaude ? "claude" : hasCodex ? "codex" : hasAgy ? "agy" : hasGemini ? "gemini" : "claude";
 
   const selectedProvider = await p.select({
     message: "Step 1/4 — Choose the active AI subscription to optimize:",
@@ -276,7 +282,8 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
     process.exit(0);
   }
 
-  const globalConfig = loadGlobalConfig();
+  // The name of a model means nothing to another provider
+  if (globalConfig.provider !== selectedProvider) globalConfig.model_override = "auto";
   globalConfig.provider = selectedProvider as ProviderId;
   if (globalConfig.provider === "custom" && !globalConfig.custom_provider) {
     p.note(
@@ -609,6 +616,7 @@ export async function runInteractiveMenu(): Promise<void> {
       }
       updateMachineState((s) => {
         s.activeRunPid = process.pid;
+        s.activeRunRepo = repoRoot;
       });
       try {
         p.intro(pc.cyan("Starting immediate session..."));

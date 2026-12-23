@@ -196,7 +196,9 @@ export const ActiveProjectSchema = z.object({
   lastOutcome: z.string().nullable().default(null),
   lastTickAt: z.string().datetime().nullable().default(null),
   // Since when every check has stepped aside for the user (null when the last one did not)
-  yieldingSince: z.string().datetime().nullable().default(null)
+  yieldingSince: z.string().datetime().nullable().default(null),
+  // `wet arm --force`: the next check sets the current backlog aside and starts a new one
+  startOver: z.boolean().default(false)
 });
 
 export const LastKnownUsageSchema = z.object({
@@ -229,6 +231,8 @@ export const CalibrationRefSchema = z.object({
 export const MachineStateSchema = z.object({
   activeProject: ActiveProjectSchema.nullable().default(null),
   activeRunPid: z.number().int().nullable().default(null),
+  // The repository that process works on: a session run by hand may be on another one than the armed
+  activeRunRepo: z.string().nullable().default(null),
   lastKnownUsage: LastKnownUsageSchema.nullable().default(null),
   // Last quota reading per model pool ("" when the provider has a single pool), for passive calibration
   calibrationRefs: z.record(z.string(), CalibrationRefSchema).default({})
@@ -341,7 +345,11 @@ export const BacklogSchema = z.object({
   audit_passes: z.number().int().min(0).default(1),
   // Consecutive audit passes that produced no new task
   empty_audit_streak: z.number().int().min(0).default(0),
-  gates_baseline: z.array(GateBaselineSchema).default([])
+  gates_baseline: z.array(GateBaselineSchema).default([]),
+  // Notional cost of the audit passes (the one of a task is in its own metrics)
+  audit_cost_usd: z.number().min(0).default(0),
+  // How the last wave ended, for a report written later
+  last_wave: z.object({ duration_ms: z.number().min(0), stop_reason: z.string() }).nullable().default(null)
 });
 
 // What wet remembers about a repository from one cycle to the next (.wet/memory.json): only what the
