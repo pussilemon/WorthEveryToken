@@ -24,7 +24,7 @@ you a branch to review and a report to read. Your checkout is never touched.
 3. **When it is time, and you are not working, a wave runs:**
    - **Audit (read-only).** The agent examines the repository through one *lens* per pass:
      correctness and security, then tests and maintainability, then product logic, UX and
-     performance. Findings that can be fixed and verified automatically become **tasks**;
+     performance, or only the areas [you chose](#choosing-what-it-works-on). Findings that can be fixed and verified automatically become **tasks**;
      the others (UI/UX, product decisions, architecture, larger refactors) become **suggestions**.
    - **Fix.** Each task runs in its own Git worktree, isolated from your checkout and from the
      other tasks.
@@ -77,9 +77,11 @@ and rejected suggestions stay. Finished tasks are not remembered: the audit sees
   about to expire (`anytime_before_reset_hours`, 0 = never). When it has stepped aside for an hour
   or more, `wet status`, `wet doctor` and the menu say so and name the process or file in the way.
 - **Run twice.** One provider and one armed repository per machine, one `wet` process at a time.
-- **Apply what cannot be verified.** Suggestions are written to the report and never applied.
+- **Apply what cannot be verified.** Suggestions are written to the report and never applied. Design
+  and behaviour only change if you ask for it (`autonomy: bold`).
 - **Edit what you protected.** Files and folders listed in `project.protected_paths` are named to
   the agents, and a task whose changes touch one is rejected and reported, whatever the agent did.
+  The same goes for everything outside `work.paths`, when you set it.
 
 ---
 
@@ -105,15 +107,15 @@ cd /path/to/repo
 wet
 ```
 
-The first time, `wet` asks three things: which subscription to use, whether to install the
-background watcher, and whether to work on this repository. Answer them (Enter accepts the
-suggestion each time) and you are done: it tells you when the first wave is planned and everything
-else happens by itself. A provider that does not report its quota adds one question: the day and
-time your subscription resets.
+The first time, `wet` asks which subscription to use, which model does the work, the hours it may
+work, whether to install the background watcher, whether to work on this repository and on what.
+Enter accepts the suggestion each time; then it tells you when the first wave is planned and
+everything else happens by itself. A provider that does not report its quota adds one question: the
+day and time your subscription resets.
 
 On a machine that is already set up, `wet` opens a menu with the state of your quota. Enter arms the
-repository you are in; the same menu pauses, disarms, shows the plan and the report, and changes
-the settings.
+repository you are in, after asking what to work on; the same menu changes that choice, pauses,
+disarms, shows the plan and the report, and changes the settings.
 
 Everything is also available without the menu:
 
@@ -134,11 +136,37 @@ git log --oneline main..ai-weekend-audit-20261207
 git merge ai-weekend-audit-20261207          # or cherry-pick single commits
 ```
 
+## Choosing what it works on
+
+When you arm a repository, or at any time from *Choose what wet works on here* in the menu:
+
+- **What it looks for.** Everything (the suggestion), or bugs, security, design and UX, performance,
+  tests and code quality; *Let me choose* offers every area, documentation and new ideas included.
+  Up to three areas get an audit pass each, which goes deeper than the shared ones; more than three
+  are grouped, so that a cycle covers them all.
+- **What it may do.**
+
+  | `autonomy` | |
+  | :--- | :--- |
+  | `safe` | Changes what is surely right and can be checked; the rest becomes suggestions |
+  | `bold` | Also improves what users see and how it behaves, one small commit each. No redesigns, new dependencies, changes to public APIs or to stored data |
+  | `report` | Changes nothing: every finding goes to the report |
+
+- **Where, and what else it should know** (under *Let me choose*). Only some folders, files it must
+  never touch, notes in your own words ("keep every text in Italian"), the branch it starts from.
+
+If you are not on the default branch, `wet` asks which of the two it should improve.
+
+The answers are saved in `<repo>/.wet/config.yaml`, which Git does not see: your files and your
+colleagues are not affected. They apply from the next wave. What was already found and is not part of
+the new choice stays in the queue. To share a choice with the project, write the same `work` section
+in `wet.config.yaml`.
+
 ## Commands
 
 | Command | What it does |
 | :--- | :--- |
-| `wet` | First run: guided setup, including the hours wet may work, with a preview of the week and of the plan. Afterwards: a menu to arm, run now, see the plan and the report, pause, disarm, change settings (working hours included) |
+| `wet` | First run: guided setup, including the model and the hours wet may work, with a preview of the week and of the plan. Afterwards: a menu to arm, choose what to work on, run now, see the plan and the report, pause, disarm, change settings (model and working hours included) |
 | `wet arm [--force]` | Make the current repository the one to work on. Arming it twice changes nothing; `--force` replaces another repository, or starts this one's cycle over |
 | `wet disarm` | Stop working on the armed repository (a running wave is stopped) |
 | `wet pause` / `wet resume` | Keep the repository armed but start no waves (a running wave ends after its current task) |
@@ -173,6 +201,11 @@ One provider is active per machine (`wet` → Settings, or `provider:` in `~/.we
 agy names each model together with its reasoning effort (`gemini-4-neon-xhigh`) and rejects an
 `--effort` that does not match: with agy, `reasoning_effort` picks the variant of the model (the
 strongest one up to the effort asked for; Gemini has no `max`, so `max` means `xhigh`).
+
+agy also has a quota per group of models: one for Gemini, one for Claude and GPT. With
+`model_override: auto` wet starts with the best model and goes on with another group when the first is
+spent, if that group is already in use in this cycle. A model chosen by name uses only its own group;
+the setup shows which quota each model draws from.
 
 Whenever the quota cannot be read, `wet` falls back on the last successful reading (up to a day
 old) and then on a reset schedule you confirmed in *Settings → Configure manual weekly reset
@@ -255,7 +288,8 @@ execution:
 ### Per project: `wet.config.yaml`
 
 Optional. `wet init` writes one with the checks it detected; [`wet.config.example.yaml`](wet.config.example.yaml)
-documents every key. The part that matters most is `quality_gates.commands`: the checks a change
+documents every key, `work` included. What you choose in the menu goes to `.wet/config.yaml` and wins
+over the same keys of this file, except that `protected_paths` add up. The part that matters most is `quality_gates.commands`: the checks a change
 must pass. Without a configuration they are detected from the toolchain:
 
 | Project | Checks |
@@ -277,6 +311,7 @@ the report. A repository with no checks at all can still be worked on, but nothi
 | `~/.wet/state.json` | The armed repository, its schedule and the last quota reading |
 | `~/.wet/calibration.json` | Measured burn rate per provider |
 | `~/.wet/logs/wet.log` | Everything `wet` did, in detail |
+| `<repo>/.wet/config.yaml` | What you chose in the menu for this repository, on this machine only |
 | `<repo>/.wet/tasks.json` | The backlog of the current cycle (tasks and suggestions) |
 | `<repo>/.wet/memory.json` | What is remembered from one cycle to the next: suggestions with your decisions, failures, false positives |
 | `<repo>/.wet/tasks-completed-*.json` | The backlogs of finished cycles (the memory can be rebuilt from them, except your decisions) |

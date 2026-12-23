@@ -203,17 +203,107 @@ describe("Orchestrator", () => {
 
   it("rejects a change to a protected path and tells the agents which paths they are", async () => {
     fs.writeFileSync(path.join(repo, "wet.config.yaml"), "project:\n  protected_paths: [src/math.js, docs/]\n");
-    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/math.js"]), makeTask("T-002", ["src/util.js"])]));
-    const adapter = makeAdapter({ runTask: editTargets });
+    saveBacklog(
+      tasksPath(),
+      makeBacklog([makeTask("T-001", ["src/app.js"]), makeTask("T-002", ["src/util.js"]), makeTask("T-003", ["src/math.js"])])
+    );
+    const adapter = makeAdapter({
+      runTask: async (prompt, workdir) => {
+        if (prompt.includes("T-001")) fs.appendFileSync(path.join(workdir, "src", "math.js"), "// while I was there\n");
+        return editTargets(prompt, workdir);
+      }
+    });
 
     const res = await orchestrator(adapter).runWave({ maxAuditPasses: 1 });
     expect(res).toMatchObject({ tasksCompleted: 1, tasksFailed: 1 });
     expect(adapter.calls.task[0]!.prompt).toContain("`src/math.js`, `docs`");
-    const [t1, t2] = backlogNow().tasks;
+    const [t1, t2, t3] = backlogNow().tasks;
+    // A task that could only be rejected is not even started
+    expect(t3!.status).toBe("pending");
+    expect(adapter.calls.task).toHaveLength(2);
     expect(t1).toMatchObject({ status: "failed", commit_sha: null });
     expect(t1!.failure_reason).toBe("Changed protected path(s), which only a human may edit: src/math.js");
     expect(t2!.status).toBe("completed");
     expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
+  });
+
+  it("works only on what the developer chose, and says so to the agents", async () => {
+    fs.writeFileSync(
+      path.join(repo, "wet.config.yaml"),
+      "work:\n  focus: [security]\n  paths: [src]\n  instructions: Keep every message in Italian\n"
+    );
+    // Found earlier, when everything was asked for
+    saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/app.js"], [], { category: "docs", lens: "reliability" })], { audit_passes: 6 }));
+    const audits = [
+      { tasks: [rawTask("Escape the name", ["src/util.js"], { category: "security" }), rawTask("Pin the test runner", ["package.json"], { category: "security" })] },
+      { tasks: [] },
+      { tasks: [] }
+    ];
+    const adapter = makeAdapter({
+      runAudit: async () => auditResult(audits.shift() ?? { tasks: [] }),
+      runTask: async (prompt, workdir) => {
+        fs.appendFileSync(path.join(workdir, "test.js"), "// a test elsewhere\n");
+        return editTargets(prompt, workdir);
+      }
+    });
+    const res = await orchestrator(adapter).runWave({});
+
+    // The six passes of the earlier choice do not use up this one
+    expect(res).toMatchObject({ outcome: "COMPLETED", stopReason: "The last two audit passes found nothing left to improve", auditPassesThisWave: 3 });
+    const [first, second] = adapter.calls.audit.map((c) => c.prompt);
+    expect(first).toContain("## This pass: Security (audit pass 7)");
+    expect(first).toContain("Work only on: **Security**");
+    expect(first).toContain("> Keep every message in Italian");
+    expect(first).not.toMatch(/\{\{[A-Z_]+\}\}/);
+    expect(second).toContain("Start from the code that handles data from outside");
+    expect(adapter.calls.task).toHaveLength(1);
+    expect(adapter.calls.task[0]!.prompt).toContain("Change files only inside: `src`");
+    expect(adapter.calls.task[0]!.prompt).toContain("> Keep every message in Italian");
+
+    const backlog = backlogNow();
+    expect(backlog.audit_lenses.slice(-3)).toEqual(["security", "security", "security"]);
+    expect(backlog.tasks.map((t) => [t.title, t.status])).toEqual([
+      ["Task T-001 implementation", "pending"],
+      ["Escape the name", "failed"]
+    ]);
+    expect(backlog.tasks[1]!.failure_reason).toBe("Changed file(s) outside the folders wet may work in (src): test.js");
+    expect(backlog.suggestions.map((s) => s.title)).toEqual(["Pin the test runner"]);
+    const report = fs.readFileSync(res.reportPath!, "utf-8");
+    expect(report).toContain("- **Asked To Work On:** Security · fixes what is surely right, suggests the rest · only in src · with your notes");
+    expect(report).toContain("(waits: not part of what wet was asked to do)");
+  });
+
+  it("changes nothing when only a report was asked for", async () => {
+    fs.writeFileSync(path.join(repo, "wet.config.yaml"), "work:\n  autonomy: report\n");
+    const adapter = makeAdapter({
+      runAudit: async (prompt) =>
+        prompt.includes("audit pass 1)") ? auditResult({ tasks: [rawTask("Guard add()", ["src/math.js"], { severity: "critical" })] }) : auditResult({})
+    });
+    const res = await orchestrator(adapter).runWave({});
+    expect(res).toMatchObject({ outcome: "COMPLETED", tasksCompleted: 0, tasksFailed: 0 });
+    expect(adapter.calls.audit[0]!.prompt).toContain('Return `"tasks": []`');
+    expect(adapter.calls.task).toHaveLength(0);
+    expect(backlogNow().tasks).toEqual([]);
+    expect(backlogNow().suggestions).toMatchObject([{ title: "Guard add()", impact: "high" }]);
+    expect(await auditCommits(backlogNow().audit_branch)).toEqual([]);
+    const report = fs.readFileSync(res.reportPath!, "utf-8");
+    expect(report).toContain("wet was asked to report and to change nothing");
+    expect(report).toContain("Nothing was changed, so there was nothing to verify.");
+  });
+
+  it("lets visible improvements become tasks only when asked to", async () => {
+    const prompts: string[] = [];
+    for (const autonomy of ["safe", "bold"]) {
+      fs.writeFileSync(path.join(repo, "wet.config.yaml"), `work:\n  focus: design\n  autonomy: ${autonomy}\n`);
+      const adapter = makeAdapter();
+      await orchestrator(adapter).runWave({ maxAuditPasses: 1 });
+      prompts.push(adapter.calls.audit[0]!.prompt);
+      archiveBacklog(repo);
+    }
+    expect(prompts[0]).toContain("It does not change public APIs, behaviour users rely on, visual design");
+    expect(prompts[1]).toContain("improve what people see and how the product behaves");
+    expect(prompts[1]).toContain("It adds no dependency");
+    for (const prompt of prompts) expect(prompt).not.toMatch(/\{\{[A-Z_]+\}\}/);
   });
 
   it("rejects a protected path touched by a repair session as well", async () => {

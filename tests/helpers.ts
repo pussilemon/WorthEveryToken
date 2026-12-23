@@ -45,6 +45,7 @@ export function makeBacklog(tasks: Task[], overrides: Partial<Backlog> = {}): Ba
     tasks,
     suggestions: [],
     audit_passes: 1,
+    audit_lenses: [],
     empty_audit_streak: 0,
     gates_baseline: [],
     audit_cost_usd: 0,

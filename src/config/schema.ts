@@ -343,6 +343,8 @@ export const BacklogSchema = z.object({
   suggestions: z.array(SuggestionSchema).default([]),
   // Number of audit passes already executed in this cycle
   audit_passes: z.number().int().min(0).default(1),
+  // The lens of each pass, the oldest first (shorter than audit_passes when older versions ran some)
+  audit_lenses: z.array(z.string()).default([]),
   // Consecutive audit passes that produced no new task
   empty_audit_streak: z.number().int().min(0).default(0),
   gates_baseline: z.array(GateBaselineSchema).default([]),
@@ -448,8 +450,36 @@ export const GeminiConfigSchema = z.object({
   binary: z.string().default("gemini")
 });
 
+export const WORK_AREAS = ["bugs", "security", "tests", "quality", "performance", "design", "docs", "ideas"] as const;
+export const WorkAreaSchema = z.enum(WORK_AREAS);
+
+/** `focus: security`, `focus: "bugs, tests"` and `focus: everything` are as good as a list */
+function toAreaList(raw: unknown): unknown {
+  const list = typeof raw === "string" ? raw.split(",") : raw;
+  if (!Array.isArray(list)) return raw;
+  const names = list.map((item) => (typeof item === "string" ? item.trim().toLowerCase() : item));
+  return names.includes("everything") ? [...WORK_AREAS] : [...new Set(names)];
+}
+
+export const AutonomySchema = z.enum(["safe", "bold", "report"]);
+
+// What wet works on in this repository
+export const WorkConfigSchema = z.object({
+  // The kinds of findings to look for
+  focus: z.preprocess(toAreaList, z.array(WorkAreaSchema).min(1)).default(() => [...WORK_AREAS]),
+  // safe: change what is surely right, suggest the rest; bold: design and behaviour too; report: change nothing
+  autonomy: AutonomySchema.default("safe"),
+  // Files and folders it may change (empty: the whole repository)
+  paths: z
+    .array(z.string().trim().min(1).refine(isSafeRepoRelativePath, "must be a relative path inside the repository"))
+    .default([]),
+  // What the developer wants the agents to know, in their own words
+  instructions: z.string().trim().max(4000).default("")
+});
+
 export const ConfigSchema = z.object({
   project: ProjectConfigSchema.default(() => ProjectConfigSchema.parse({})),
+  work: WorkConfigSchema.default(() => WorkConfigSchema.parse({})),
   limits: LimitsConfigSchema.default(() => LimitsConfigSchema.parse({})),
   quality_gates: QualityGatesConfigSchema.default(() => QualityGatesConfigSchema.parse({})),
   agy: AgyConfigSchema.default(() => AgyConfigSchema.parse({})),
@@ -467,6 +497,9 @@ export type RememberedSuggestion = z.infer<typeof RememberedSuggestionSchema>;
 export type RememberedTask = z.infer<typeof RememberedTaskSchema>;
 export type Memory = z.infer<typeof MemorySchema>;
 export type WetConfig = z.infer<typeof ConfigSchema>;
+export type WorkConfig = z.infer<typeof WorkConfigSchema>;
+export type WorkArea = z.infer<typeof WorkAreaSchema>;
+export type Autonomy = z.infer<typeof AutonomySchema>;
 export type QualityGateCommand = z.infer<typeof QualityGateCommandSchema>;
 export type TaskCategory = z.infer<typeof TaskCategorySchema>;
 export type TaskSeverity = z.infer<typeof TaskSeveritySchema>;

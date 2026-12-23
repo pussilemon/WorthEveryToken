@@ -10,6 +10,7 @@ Look at the whole project through this lens:
 
 {{DEPTH_NOTE}}
 
+{{WORK_SCOPE}}
 ## Already known (do NOT report these again)
 This list covers every earlier audit of this project. The same problem in other words, or seen from
 another file, is still the same problem. Do not spend time confirming these items: look for what is
@@ -20,29 +21,12 @@ NOT here. When you find something new next to a known item, report only the new 
 ## What to produce
 Read the code that matters before judging it, then split your findings in these lists.
 
-### 1. `tasks`: changes an autonomous agent can apply safely tonight
-A finding is a task ONLY if all of these hold:
-- It is objectively correct: a real defect, a missing test, a clear improvement nobody would dispute.
-- It is atomic: 1 to 6 files, solvable in under 15 minutes by an engineer with a clean context.
-- Its success can be checked automatically by the project's quality gates: {{QUALITY_GATES}}
-- It does not change public APIs, behaviour users rely on, visual design or product decisions.
-- It changes none of the protected paths, which only a human may edit: {{PROTECTED_PATHS}}.
-  A finding about one of them is a suggestion.
-
-At most {{MAX_TASKS}} tasks, ordered by severity (`critical` > `high` > `medium` > `low`).
-Declare `depends_on` when a task needs the changes of another task from this same answer.
-
-### 2. `suggestions`: improvements that need a human decision
-Everything valuable that is NOT safe to apply unattended goes here instead: UI/UX changes, product
-logic and behaviour changes, architecture, new features, larger refactors, anything subjective or
-not verifiable by the quality gates. Be concrete: say what is wrong and what you would do.
-These are shown to the developer in a report and are never applied automatically.
-
+{{TASK_RULES}}
 ### 3. `resolved`: known suggestions that are no longer needed
 Ids (`S-...`) of suggestions from the list above that the code you read already solves completely.
 Only the ones you came across and are sure about; do not go looking for them.
 
-No speculative or cosmetic findings in any list. An empty list is a valid answer when you find
+No speculative findings and no nitpicks in any list: each one must matter to somebody. An empty list is a valid answer when you find
 nothing worth reporting.
 
 ## Output format

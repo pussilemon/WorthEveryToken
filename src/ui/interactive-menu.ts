@@ -2,6 +2,7 @@ import * as p from "@clack/prompts";
 import pc from "picocolors";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { execa } from "execa";
 import {
   hasGlobalConfig,
@@ -17,13 +18,12 @@ import {
   releaseRunLock,
   updateMachineState
 } from "../config/global-store.js";
-import { WorkHoursSchema, type ProviderId, type WetGlobalConfig, type WorkHours } from "../config/schema.js";
+import { WorkHoursSchema, type ProviderId, type WetConfig, type WetGlobalConfig, type WorkHours } from "../config/schema.js";
 import { WORK_HOURS_PRESETS, describeWorkHours, parseRangeList } from "../scheduler/work-hours.js";
 import { getAdapter } from "../adapters/registry.js";
 import type { UsageSnapshot } from "../adapters/agent-adapter.js";
 import { assessSchedule, fromLastKnownUsage, toLastKnownUsage } from "../scheduler/planning.js";
 import { classifyTopology } from "../scheduler/quota-topology.js";
-import { discoverAgyModels } from "../adapters/agy-adapter.js";
 import {
   installBackgroundWatcher,
   uninstallBackgroundWatcher,
@@ -41,6 +41,9 @@ import {
 } from "./formatters.js";
 import type { WavePlan } from "../scheduler/wave-planner.js";
 import { loadConfig, getWetDir } from "../config/loader.js";
+import { describeWork } from "../core/work-scope.js";
+import { chooseEffort, chooseModel, chooseModelAndEffort } from "./model-setup.js";
+import { chooseWork } from "./work-setup.js";
 import { runManualSession } from "../core/manual-run.js";
 import { Reporter } from "../telemetry/reporter.js";
 import { getVersion } from "../utils/version.js";
@@ -61,7 +64,8 @@ export function describeNextSteps(params: {
   plan: WavePlan;
   watcherActive: boolean;
   intervalMinutes: number;
-  branchPrefix?: string;
+  /** Tells the branch and what it works on */
+  config?: WetConfig;
 }): string {
   const { plan } = params;
   const lines: string[] = [];
@@ -71,6 +75,11 @@ export function describeNextSteps(params: {
       ? `• wet checks your quota every ${params.intervalMinutes} minutes (that costs no tokens).`
       : pc.yellow("• The background watcher is NOT installed: nothing starts by itself.\n  Install it with 'wet service install'.")
   );
+
+  if (params.config) {
+    const work = describeWork(params.config.work);
+    lines.push(`• Works on: ${work.length > 60 ? `${work.slice(0, 59)}…` : work}`);
+  }
 
   const nextWave = plan.timeline[0];
   const waves = `${plan.wavesNeeded} wave${plan.wavesNeeded === 1 ? "" : "s"}`;
@@ -101,7 +110,11 @@ export function describeNextSteps(params: {
   if ((plan.expectedUnusedPct ?? 0) >= 1) {
     lines.push(pc.yellow(`• Little time is left before the reset: about ${plan.expectedUnusedPct}% will expire this time.`));
   }
-  lines.push(`• Changes go to the branch ${params.branchPrefix ?? "ai-weekend-audit"}-<date>.`);
+  lines.push(
+    params.config?.work.autonomy === "report"
+      ? "• It only reports: no file of yours is changed."
+      : `• Changes go to the branch ${params.config?.project.audit_branch_prefix ?? "ai-weekend-audit"}-<date>.`
+  );
   lines.push("• Your checkout and your branches are never touched.");
   lines.push("• 'wet status' shows what happened, 'wet report' the results.");
   lines.push("• Run 'wet' again to pause, disarm or change settings.");
@@ -272,7 +285,7 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
   const defaultProvider = hasGlobalConfig() ? globalConfig.provider : hasClaude ? "claude" : hasCodex ? "codex" : hasAgy ? "agy" : hasGemini ? "gemini" : "claude";
 
   const selectedProvider = await p.select({
-    message: "Step 1/4 — Choose the active AI subscription to optimize:",
+    message: "Step 1 — Choose the active AI subscription to optimize:",
     options: providerOptions,
     initialValue: defaultProvider
   });
@@ -292,8 +305,11 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
     );
   }
 
+  // A provider described by hand takes its model from its own command line: one step less
+  const steps = globalConfig.provider === "custom" ? 4 : 5;
+
   // Step 2: Auto-detect live quota and topology
-  s.start(`Step 2/4 — Detecting quota, buckets, and topology for ${selectedProvider}...`);
+  s.start(`Step 2/${steps} — Detecting quota, buckets, and topology for ${selectedProvider}...`);
   const adapter = getAdapter(globalConfig.provider, globalConfig);
   const usage = await adapter.probeUsage();
   s.stop("Live detection complete.");
@@ -366,17 +382,27 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
     }
   }
 
-  // Step 3: the hours that belong to wet, with a preview of what it would do
-  const hours = await chooseWorkHours({ globalConfig, usage, step: "Step 3/4" });
+  // Step 3: the model, one Enter for the best there is
+  if (globalConfig.provider !== "custom") {
+    const model = await chooseModelAndEffort({ globalConfig, usage, step: `Step 3/${steps}` });
+    if (model === null) {
+      p.cancel("Setup cancelled.");
+      process.exit(0);
+    }
+    Object.assign(globalConfig, model);
+  }
+
+  // The hours that belong to wet, with a preview of what it would do
+  const hours = await chooseWorkHours({ globalConfig, usage, step: `Step ${steps - 1}/${steps}` });
   if (hours === null) {
     p.cancel("Setup cancelled.");
     process.exit(0);
   }
   globalConfig.schedule.work_hours = hours;
 
-  // Step 4: the background watcher is what makes everything else automatic
+  // The background watcher is what makes everything else automatic
   const installWatcher = await p.confirm({
-    message: "Step 4/4 — Install the background watcher (it starts the work by itself)?",
+    message: `Step ${steps}/${steps} — Install the background watcher (it starts the work by itself)?`,
     initialValue: true
   });
 
@@ -392,30 +418,59 @@ export async function runFirstRunWizard(): Promise<{ globalConfig: WetGlobalConf
   }
   const watcherActive = (await getWatcherStatus()).active === true;
 
-  let armed = false;
   const repoRoot = resolveGitRoot(process.cwd());
-  const alreadyArmed = loadMachineState().activeProject;
-  if (repoRoot && (!alreadyArmed || alreadyArmed.repoPath === repoRoot)) {
+  const before = loadMachineState().activeProject;
+  let armed = repoRoot !== null && before?.repoPath === repoRoot;
+  if (repoRoot && !before) {
     const arm = await p.confirm({
       message: `Work on this repository (${path.basename(repoRoot)}) before the next reset?`,
       initialValue: true
     });
     if (arm === true) {
-      armProject(repoRoot, { forceReplace: false });
-      ensureWetIgnored(repoRoot);
-      armed = true;
-      const { plan } = assessSchedule({ globalConfig, machineState: loadMachineState(), usage });
-      p.note(
-        describeNextSteps({ plan, watcherActive, intervalMinutes: globalConfig.schedule.watcher_interval_minutes }),
-        armedTitle(path.basename(repoRoot), watcherActive)
-      );
+      if (await chooseWork(repoRoot)) {
+        armProject(repoRoot, { forceReplace: false });
+        ensureWetIgnored(repoRoot);
+        armed = true;
+      } else {
+        p.note("Run 'wet' here again when you want to choose what it works on.", "This repository is not armed");
+      }
     }
   } else if (!repoRoot) {
     p.note("To choose the repository to work on: cd into it and run 'wet' again.", "No repository here");
   }
+  if (repoRoot && armed) {
+    const { plan } = assessSchedule({ globalConfig, machineState: loadMachineState(), usage });
+    p.note(
+      describeNextSteps({
+        plan,
+        watcherActive,
+        intervalMinutes: globalConfig.schedule.watcher_interval_minutes,
+        config: loadConfig(repoRoot)
+      }),
+      armedTitle(path.basename(repoRoot), watcherActive)
+    );
+  }
 
   p.outro(pc.green(`WorthEveryToken v${getVersion()} configured successfully!`));
   return { globalConfig, armed };
+}
+
+/** What the armed project is worked on for, or null when its configuration cannot be read. */
+function armedWork(repoPath: string | undefined): string | null {
+  if (!repoPath || !fs.existsSync(repoPath)) return null;
+  try {
+    return describeWork(loadConfig(repoPath).work);
+  } catch {
+    return null;
+  }
+}
+
+/** A cycle that was over because nothing was left to do has something to do again. */
+function reopenCycle(repoRoot: string): void {
+  const project = loadMachineState().activeProject;
+  if (project?.repoPath !== repoRoot || project.status !== "completed_cycle") return;
+  // Without the lock the next check treats the project as just armed: a finished backlog is set aside
+  updateActiveProject({ status: "armed", nextWakeAt: null, lockedCycleResetAt: null });
 }
 
 export async function runInteractiveMenu(): Promise<void> {
@@ -429,7 +484,7 @@ export async function runInteractiveMenu(): Promise<void> {
   const machineState = loadMachineState();
   const cwd = process.cwd();
   const repoRoot = resolveGitRoot(cwd);
-  const projectConfig = repoRoot && fs.existsSync(path.join(repoRoot, "wet.config.yaml")) ? loadConfig(repoRoot) : undefined;
+  const projectConfig = repoRoot ? loadConfig(repoRoot) : undefined;
   const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
   const topModel = adapter.getTopModelProfile(globalConfig);
   const watcherStatus = await getWatcherStatus();
@@ -478,6 +533,7 @@ export async function runInteractiveMenu(): Promise<void> {
       model: plan.selectedModel ?? topModel.model,
       usage: displayUsage,
       activeProject: machineState.activeProject,
+      work: armedWork(machineState.activeProject?.repoPath),
       watcher: watcherStatus,
       plan,
       topologyType: topology.type,
@@ -503,38 +559,43 @@ export async function runInteractiveMenu(): Promise<void> {
             : "not a Git repository: cd into one first"
       },
       {
+        value: "work",
+        label: "2. Choose what wet works on here",
+        hint: projectConfig ? describeWork(projectConfig.work).slice(0, 42) : "not a Git repository"
+      },
+      {
         value: "run_now",
-        label: "2. Run a session now (audit + fix)",
+        label: "3. Run a session now (audit + fix)",
         hint: "without waiting for the schedule"
       },
       {
         value: "view_plan",
-        label: "3. View the wave plan and the quota",
+        label: "4. View the wave plan and the quota",
         hint: "quota buckets, timeline, measured burn rate"
       },
       {
         value: "view_report",
-        label: "4. Show the latest report",
+        label: "5. Show the latest report",
         hint: ".wet/REPORT-*.md"
       },
       {
         value: "pause_resume",
-        label: isPaused ? "5. Resume the paused project" : "5. Pause the armed project",
+        label: isPaused ? "6. Resume the paused project" : "6. Pause the armed project",
         hint: armed ? (isPaused ? armed.repoName : `${armed.repoName}: kept, but no wave starts`) : "none armed"
       },
       {
         value: "disarm",
-        label: "6. Disarm the armed project",
+        label: "7. Disarm the armed project",
         hint: armed ? armed.repoName : "none armed"
       },
       {
         value: "settings",
-        label: "7. Settings",
+        label: "8. Settings",
         hint: "provider, model, reset schedule, background watcher"
       },
       {
         value: "exit",
-        label: "8. Exit"
+        label: "9. Exit"
       }
     ]
   });
@@ -551,31 +612,40 @@ export async function runInteractiveMenu(): Promise<void> {
         return;
       }
 
-      const armResult = armProject(repoRoot, { forceReplace: false });
-      if (armResult.conflict && armResult.existingProject) {
+      if (armed && !armedHere) {
         const replace = await p.confirm({
-          message: `The active project is currently "${armResult.existingProject.repoName}" (${armResult.existingProject.repoPath}).\nDo you want to disarm it and schedule this directory?`,
+          message: `The active project is currently "${armed.repoName}" (${armed.repoPath}).\nDo you want to disarm it and schedule this directory?`,
           initialValue: false
         });
-
         if (!replace || p.isCancel(replace)) {
           p.outro("Previous schedule preserved unchanged.");
           return;
         }
+      }
 
-        armProject(repoRoot, { forceReplace: true });
+      let config = loadConfig(repoRoot);
+      if (!armedHere) {
+        const chosen = await chooseWork(repoRoot);
+        if (!chosen) {
+          p.outro("Nothing was changed: this repository is not armed.");
+          return;
+        }
+        config = chosen;
+        armProject(repoRoot, { forceReplace: Boolean(armed) });
       }
 
       // Keep wet's working directory out of `git status` without touching tracked files
       ensureWetIgnored(repoRoot);
 
-      const gates = loadConfig(repoRoot).quality_gates.commands;
-      p.note(
-        gates.length > 0
-          ? gates.map((g) => `• ${g.name}: ${g.cmd}`).join("\n")
-          : "No toolchain detected: changes will NOT be verified automatically.\nRun 'wet init' and add your checks under quality_gates.commands.",
-        "Quality gates for this project"
-      );
+      const gates = config.quality_gates.commands;
+      if (config.work.autonomy !== "report") {
+        p.note(
+          gates.length > 0
+            ? gates.map((g) => `• ${g.name}: ${g.cmd}`).join("\n")
+            : "No toolchain detected: changes will NOT be verified automatically.\nRun 'wet init' and add your checks under quality_gates.commands.",
+          "Quality gates for this project"
+        );
+      }
       // Without the watcher nothing would ever start: offer it right here
       let watcherActive = watcherStatus.active === true;
       if (!watcherActive) {
@@ -594,13 +664,34 @@ export async function runInteractiveMenu(): Promise<void> {
           plan,
           watcherActive,
           intervalMinutes: globalConfig.schedule.watcher_interval_minutes,
-          branchPrefix: projectConfig?.project.audit_branch_prefix
+          config
         }),
-        armResult.alreadyArmed
-          ? `"${path.basename(repoRoot)}": ${formatStatusLabel(armResult.activeProject?.status ?? "armed")}`
+        armedHere && armed
+          ? `"${path.basename(repoRoot)}": ${formatStatusLabel(armed.status)}`
           : armedTitle(path.basename(repoRoot), watcherActive)
       );
-      p.outro(pc.green(armResult.alreadyArmed ? "Nothing to do: wet is taking care of it." : `Project ${path.basename(repoRoot)} armed successfully!`));
+      p.outro(pc.green(armedHere ? "Nothing to do: wet is taking care of it." : `Project ${path.basename(repoRoot)} armed successfully!`));
+      break;
+    }
+
+    case "work": {
+      if (!repoRoot) {
+        p.note("Current directory is not a Git repository. Navigate to a Git repo first.", "Error");
+        return;
+      }
+      const chosen = await chooseWork(repoRoot);
+      if (!chosen) {
+        p.outro("Nothing was changed.");
+        return;
+      }
+      ensureWetIgnored(repoRoot);
+      const changed = !isDeepStrictEqual([projectConfig?.work, projectConfig?.project], [chosen.work, chosen.project]);
+      if (armedHere && changed) reopenCycle(repoRoot);
+      p.outro(
+        armedHere
+          ? pc.green(changed ? "Saved. wet follows it from its next wave." : "Nothing was changed.")
+          : `${pc.green("Saved.")} This repository is not armed: choose 1 in the menu, or run 'wet arm'.`
+      );
       break;
     }
 
@@ -620,6 +711,7 @@ export async function runInteractiveMenu(): Promise<void> {
       });
       try {
         p.intro(pc.cyan("Starting immediate session..."));
+        p.log.info(`Works on: ${describeWork(loadConfig(repoRoot).work)}`);
         ensureWetIgnored(repoRoot);
         // A session takes a long time: show what is going on
         setConsoleLogLevel("info");
@@ -714,60 +806,16 @@ export async function runInteractiveMenu(): Promise<void> {
       if (settingChoice === "provider") {
         await runFirstRunWizard();
       } else if (settingChoice === "model") {
-        const s = p.spinner();
-        s.start(`Discovering available models for ${globalConfig.provider}...`);
-        let availableModels: string[] = [];
-        if (globalConfig.provider === "agy") {
-          availableModels = await discoverAgyModels(projectConfig?.agy?.binary);
-        } else if (globalConfig.provider === "claude") {
-          availableModels = ["opus", "sonnet", "haiku"];
-        }
-        s.stop(
-          availableModels.length > 0
-            ? `Found ${availableModels.length} models.`
-            : "This CLI does not list its models: type a model name or keep 'auto'."
-        );
-
-        let chosen: string | symbol;
-        if (availableModels.length > 0) {
-          chosen = await p.select({
-            message: "Select model override:",
-            options: [
-              { value: "auto", label: "auto (the provider's best model)" },
-              ...availableModels.map((m) => ({ value: m, label: m })),
-              ...(globalConfig.model_override !== "auto" && !availableModels.includes(globalConfig.model_override)
-                ? [{ value: globalConfig.model_override, label: `${globalConfig.model_override} (current)` }]
-                : [])
-            ],
-            initialValue: globalConfig.model_override ?? "auto"
-          });
-        } else {
-          chosen = await p.text({
-            message: "Model name ('auto' lets the CLI use its default):",
-            initialValue: globalConfig.model_override ?? "auto",
-            validate: (val) => (typeof val === "string" && val.trim().length > 0 ? undefined : "Enter a model name or 'auto'")
-          });
-        }
-
-        if (!p.isCancel(chosen)) {
-          globalConfig.model_override = String(chosen).trim();
+        const model = await chooseModel({ globalConfig, projectConfig, usage });
+        if (model !== null) {
+          globalConfig.model_override = model;
           saveGlobalConfig(globalConfig);
           p.outro(`Model updated to: ${globalConfig.model_override}`);
         }
       } else if (settingChoice === "effort") {
-        const effort = await p.select({
-          message: "Reasoning effort for audits and tasks:",
-          options: [
-            { value: "max", label: "max (best results, burns quota fastest)" },
-            { value: "xhigh", label: "xhigh" },
-            { value: "high", label: "high" },
-            { value: "medium", label: "medium" },
-            { value: "low", label: "low" }
-          ],
-          initialValue: globalConfig.reasoning_effort
-        });
-        if (!p.isCancel(effort)) {
-          globalConfig.reasoning_effort = effort as WetGlobalConfig["reasoning_effort"];
+        const effort = await chooseEffort(globalConfig.reasoning_effort);
+        if (effort !== null) {
+          globalConfig.reasoning_effort = effort;
           saveGlobalConfig(globalConfig);
           p.outro(`Reasoning effort set to: ${globalConfig.reasoning_effort}`);
         }

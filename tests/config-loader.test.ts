@@ -5,7 +5,10 @@ import os from "node:os";
 import yaml from "yaml";
 import { loadConfig, getWetDir, autoDetectQualityGates, compilePrompt, loadBacklog, resolvePromptPath,
   quarantineBacklog,
-  archiveBacklog
+  archiveBacklog,
+  getLocalConfigPath,
+  loadLocalConfig,
+  saveLocalConfig
 } from "../src/config/loader.js";
 
 describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () => {
@@ -51,6 +54,36 @@ describe("ConfigLoader & Path Resolution (Anti-EISDIR & cwd Independence)", () =
     expect(config.project.root).toBe(path.resolve(tmpDir));
     expect(config.project.base_branch).toBe("develop");
     expect(config.limits.max_total_tasks).toBe(42);
+  });
+
+  it("puts what was chosen in the menu over the project's file, without touching it", () => {
+    const shared = path.join(tmpDir, "wet.config.yaml");
+    const text = "project:\n  base_branch: develop\n  protected_paths: [legal.html]\nwork:\n  focus: [bugs, tests]\n  instructions: Shared note\nquality_gates:\n  commands:\n    - { name: test, cmd: make test }\n";
+    fs.writeFileSync(shared, text);
+    expect(loadConfig(tmpDir).work).toEqual({ focus: ["bugs", "tests"], autonomy: "safe", paths: [], instructions: "Shared note" });
+
+    saveLocalConfig(tmpDir, { work: { focus: ["design"], autonomy: "bold" }, project: { protected_paths: ["secrets/", "legal.html"] } });
+    const config = loadConfig(tmpDir);
+    expect(config.work).toEqual({ focus: ["design"], autonomy: "bold", paths: [], instructions: "Shared note" });
+    // Protection only grows; what was not chosen stays as the project wants it
+    expect(config.project).toMatchObject({ base_branch: "develop", protected_paths: ["legal.html", "secrets/"] });
+    expect(config.quality_gates.commands).toEqual([{ name: "test", cmd: "make test" }]);
+    expect(fs.readFileSync(shared, "utf-8")).toBe(text);
+
+    // The next choice changes only what it names
+    saveLocalConfig(tmpDir, { work: { autonomy: "report" } });
+    expect(loadLocalConfig(tmpDir)).toEqual({ work: { focus: ["design"], autonomy: "report" }, project: { protected_paths: ["secrets/", "legal.html"] } });
+    expect(loadConfig(shared).work.autonomy).toBe("report");
+  });
+
+  it("names the file a mistake is in", () => {
+    fs.mkdirSync(path.join(tmpDir, ".wet"));
+    fs.writeFileSync(getLocalConfigPath(tmpDir), "work:\n  autonomy: yolo\n");
+    expect(() => loadConfig(tmpDir)).toThrow(`Invalid ${getLocalConfigPath(tmpDir)}: work.autonomy`);
+    expect(() => saveLocalConfig(tmpDir, { work: { autonomy: "safe" } })).toThrow("work.autonomy");
+    fs.writeFileSync(getLocalConfigPath(tmpDir), "");
+    fs.writeFileSync(path.join(tmpDir, "wet.config.yaml"), "work:\n  focus: colours\n");
+    expect(() => loadConfig(tmpDir)).toThrow(`Invalid ${path.join(tmpDir, "wet.config.yaml")}: work.focus`);
   });
 
   it("should preserve absolute project.root if specified in wet.config.yaml", () => {

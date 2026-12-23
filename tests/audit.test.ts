@@ -1,29 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
-  AUDIT_LENSES,
   extractAuditJson,
   highestItemNumber,
-  lensForPass,
   parseAuditOutput,
   breakDependencyCycles
 } from "../src/core/audit.js";
 import type { KnownMatch } from "../src/core/memory.js";
 import { auditAnswer, makeTask, rawTask } from "./helpers.js";
-
-describe("audit lenses", () => {
-  it("gives every pass its own lens and revisits them in later rounds", () => {
-    expect(AUDIT_LENSES.map((l) => l.id)).toEqual(["correctness", "reliability", "product"]);
-    expect(lensForPass(1)).toMatchObject({ id: "correctness", round: 1 });
-    expect(lensForPass(2)).toMatchObject({ id: "reliability", round: 1 });
-    expect(lensForPass(3)).toMatchObject({ id: "product", round: 1 });
-    expect(lensForPass(4)).toMatchObject({ id: "correctness", round: 2 });
-    expect(lensForPass(9)).toMatchObject({ id: "product", round: 3 });
-    expect(lensForPass(0).id).toBe("correctness");
-    // The product lens is the one that looks beyond bugs and tests
-    expect(lensForPass(3).focus).toMatch(/User interface/);
-    expect(lensForPass(3).focus).toMatch(/Logic and flow/);
-  });
-});
 
 describe("audit answer parsing", () => {
   it("finds the JSON in tags, in a fenced block or bare in the text", () => {
@@ -128,6 +111,15 @@ describe("audit answer parsing", () => {
     expect(parsed.suggestions[3]).toMatchObject({ area: "ui_ux", impact: "high", effort: "large", rationale: "r", proposal: "p" });
     expect(parsed.notes.some((n) => n.includes("too large"))).toBe(true);
     expect(parsed.notes.some((n) => n.includes("no target files"))).toBe(true);
+  });
+
+  it("keeps a task as a suggestion when the developer does not let wet change those files", () => {
+    const parsed = parseAuditOutput(auditAnswer({ tasks: [rawTask("Fix the policy", ["legal.html"], { severity: "critical" }), rawTask("Real fix", ["src/a.ts"])] }), {
+      refuse: (files) => (files.includes("legal.html") ? "it is protected" : null)
+    })!;
+    expect(parsed.tasks.map((t) => [t.id, t.title])).toEqual([["T-001", "Real fix"]]);
+    expect(parsed.suggestions).toMatchObject([{ id: "S-001", title: "Fix the policy", impact: "high", files: ["legal.html"], proposal: "Tests pass" }]);
+    expect(parsed.notes).toContain('Converted task "Fix the policy" into a suggestion (it is protected)');
   });
 
   it("drops repetitions, keeps what they add to a known suggestion and respects the task limit", () => {

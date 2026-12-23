@@ -44,7 +44,7 @@ export async function runManualSession(repoRoot: string, options: ManualRunOptio
   }
 
   // Asked for by the user: with the backlog finished, a new one is started instead of doing nothing
-  retireFinishedBacklog(config.project.root, {
+  retireFinishedBacklog(config, {
     maxAuditPasses: globalConfig.execution.max_audit_passes_per_cycle,
     cycleStart: cycleStartOf(assessment)
   });

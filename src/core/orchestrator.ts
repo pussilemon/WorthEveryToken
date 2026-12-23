@@ -28,7 +28,6 @@ import {
 import {
   breakDependencyCycles,
   highestItemNumber,
-  lensForPass,
   parseAuditOutput
 } from "./audit.js";
 import { auditsRanDry } from "./cycle.js";
@@ -36,7 +35,18 @@ import { KnownFindings, loadMemory, noteRepeated, setSuggestionStatus, tasksLeft
 import { logger } from "../utils/logger.js";
 import { loadGlobalConfig } from "../config/global-store.js";
 import { ensureWetIgnored } from "../utils/git-root.js";
-import { describeProtectedChange, describeProtectedPaths, touchedProtectedPaths } from "./protected-paths.js";
+import { describeProtectedPaths } from "./protected-paths.js";
+import {
+  countPasses,
+  depthNote,
+  describeWorkForAudit,
+  describeWorkForChanges,
+  lensHistory,
+  nextLens,
+  refusedChange,
+  runnableTasks,
+  taskRulesTemplate
+} from "./work-scope.js";
 
 export type WaveOutcome =
   | "COMPLETED"
@@ -89,7 +99,7 @@ export interface WaveRunResult {
 type AuditPassResult =
   | { status: "ok"; newTasks: number; newSuggestions: number }
   | { status: "rate_limited"; type: "5h" | "weekly"; reset?: string }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string; lens: string };
 
 /** A quota bucket is considered exhausted from this usage on (the provider refuses new work). */
 const EXHAUSTED_PCT = 99.5;
@@ -202,6 +212,7 @@ export class Orchestrator {
       tasks,
       suggestions: [],
       audit_passes: 0,
+      audit_lenses: [],
       empty_audit_streak: 0,
       gates_baseline: [],
       audit_cost_usd: 0,
@@ -229,6 +240,11 @@ export class Orchestrator {
     }
   }
 
+  private countPass(backlog: Backlog, lens: string): void {
+    backlog.audit_lenses = [...lensHistory(backlog), lens];
+    backlog.audit_passes = backlog.audit_lenses.length;
+  }
+
   /** wet's working directory inside the repository, kept out of `git status` from the first moment. */
   private prepareWetDir(): void {
     fs.mkdirSync(this.wetDir, { recursive: true });
@@ -240,7 +256,8 @@ export class Orchestrator {
     options: { maxTasks?: number; selectedModel?: string | null; deadlineAt?: Date; onUsageObserved?: (b: QuotaBucket[]) => void }
   ): Promise<AuditPassResult> {
     const pass = backlog.audit_passes + 1;
-    const lens = lensForPass(pass);
+    const { work } = this.config;
+    const lens = nextLens(work, backlog);
     const max = options.maxTasks ?? this.config.limits.max_total_tasks ?? this.globalConfig.execution.max_tasks_per_audit;
     logger.info({ pass, lens: lens.id, maxTasks: max, provider: this.adapter.provider }, "Starting Phase 1 read-only audit pass");
 
@@ -254,17 +271,17 @@ export class Orchestrator {
     try {
       const auditPrompt = compilePrompt("prompts/phase1-audit.md", {
         REPO_PATH: path.resolve(auditWorktreePath),
-        MAX_TASKS: String(max),
         LENS_NAME: lens.name,
         LENS_FOCUS: lens.focus,
         PASS_NUMBER: String(pass),
-        DEPTH_NOTE:
-          lens.round > 1
-            ? `This lens was already used ${lens.round - 1} time(s) in this cycle. Go deeper: read the modules and code paths that the findings listed below do not touch.`
-            : "",
+        DEPTH_NOTE: depthNote(lens.round),
+        WORK_SCOPE: describeWorkForAudit(work),
         KNOWN_ITEMS: known.describe(),
-        QUALITY_GATES: this.qualityGatesRunner.getActiveGates().map((g) => g.name).join(", ") || "none (no automated checks)",
-        PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths),
+        TASK_RULES: compilePrompt(taskRulesTemplate(work.autonomy), {
+          MAX_TASKS: String(max),
+          QUALITY_GATES: this.qualityGatesRunner.getActiveGates().map((g) => g.name).join(", ") || "none (no automated checks)",
+          PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths)
+        }),
         CATEGORIES: TASK_CATEGORIES.join(" | ")
       });
 
@@ -294,7 +311,8 @@ export class Orchestrator {
       maxTasks: max,
       pass,
       lens: lens.id,
-      known
+      known,
+      refuse: (files) => (work.autonomy === "report" ? "only a report was asked for" : refusedChange(files, this.config))
     });
 
     if (!parsed) {
@@ -304,14 +322,14 @@ export class Orchestrator {
       const exhausted = await this.verifyQuotaExhaustion();
       if (exhausted) return { status: "rate_limited", ...exhausted };
       const detail = result.error ?? "the answer did not contain a JSON backlog in <WET_BACKLOG_JSON> tags";
-      return { status: "failed", error: `Audit pass ${pass} (${lens.name}) produced no usable backlog: ${detail}` };
+      return { status: "failed", lens: lens.id, error: `Audit pass ${pass} (${lens.name}) produced no usable backlog: ${detail}` };
     }
 
     for (const note of parsed.notes) logger.debug({ note }, "Audit normalization");
 
     backlog.tasks.push(...parsed.tasks);
     backlog.suggestions.push(...parsed.suggestions);
-    backlog.audit_passes = pass;
+    this.countPass(backlog, lens.id);
     backlog.empty_audit_streak =
       parsed.tasks.length === 0 && parsed.suggestions.length === 0 ? backlog.empty_audit_streak + 1 : 0;
     saveBacklog(this.tasksPath, backlog);
@@ -443,8 +461,9 @@ export class Orchestrator {
       }
     }
 
-    // Baseline: learn which quality gates are meaningful on the untouched code
-    if (backlog.gates_baseline.length === 0 && this.qualityGatesRunner.getActiveGates().length > 0) {
+    // Baseline: learn which quality gates are meaningful on the untouched code (when any code will change)
+    const changesCode = this.config.work.autonomy !== "report";
+    if (changesCode && backlog.gates_baseline.length === 0 && this.qualityGatesRunner.getActiveGates().length > 0) {
       const baselineDir = await this.gitManager.createWorktree("baseline");
       try {
         backlog.gates_baseline = await this.qualityGatesRunner.establishBaseline(baselineDir);
@@ -468,7 +487,7 @@ export class Orchestrator {
     const saveReport = (): string => {
       activeBacklog.last_wave = { duration_ms: Date.now() - startTime, stop_reason: this.stopReason };
       saveBacklog(this.tasksPath, activeBacklog);
-      return Reporter.saveReport({ auditBranch, backlog: activeBacklog, provider: this.adapter.provider }, this.wetDir);
+      return Reporter.saveReport({ auditBranch, backlog: activeBacklog, provider: this.adapter.provider, config: this.config }, this.wetDir);
     };
     let handlingSignal = false;
     const handleSignal = async (sig: string) => {
@@ -590,7 +609,8 @@ export class Orchestrator {
           TASK_DESCRIPTION: task.description,
           ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n"),
           QUALITY_GATES: this.qualityGatesRunner.describeGates(),
-          PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths)
+          PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths),
+          WORK_SCOPE: describeWorkForChanges(this.config)
         });
 
         const runLimits = {
@@ -653,8 +673,8 @@ export class Orchestrator {
           return "skipped";
         }
 
-        const protectedChange = touchedProtectedPaths(changedByAgent, this.config.project.protected_paths);
-        if (protectedChange.length > 0) return await fail(describeProtectedChange(protectedChange));
+        const refused = refusedChange(changedByAgent, this.config);
+        if (refused) return await fail(refused);
 
         task.digest = result.digest ?? {
           files_changed: [],
@@ -674,7 +694,11 @@ export class Orchestrator {
           options.hardStopAt,
           effectiveModel,
           modelProfile.extraFlags,
-          { ...runLimits, logDir: this.logsDir }
+          {
+            ...runLimits,
+            logDir: this.logsDir,
+            limits: `Never modify the protected paths: ${describeProtectedPaths(this.config.project.protected_paths)}.\n${describeWorkForChanges(this.config)}`
+          }
         );
 
         if (repairOutcome.costUsd) {
@@ -695,8 +719,8 @@ export class Orchestrator {
         // The digest is what the agent claims; the worktree is what it really did
         const changedFiles = await this.gitManager.listChangedFiles(worktreePath);
         // The repair sessions could have touched them too: checked again on what is about to be committed
-        const protectedRepair = touchedProtectedPaths(changedFiles, this.config.project.protected_paths);
-        if (protectedRepair.length > 0) return await fail(describeProtectedChange(protectedRepair));
+        const refusedRepair = refusedChange(changedFiles, this.config);
+        if (refusedRepair) return await fail(refusedRepair);
         if (task.digest) task.digest.files_changed = changedFiles;
 
         const sha = await this.gitManager.commitTaskInWorktree(task.id, task, worktreePath);
@@ -726,27 +750,28 @@ export class Orchestrator {
       // Alternate between executing the queue and auditing again through the next lens, until
       // the quota window, the clock, a guard or the lack of findings ends the wave.
       for (;;) {
-        const pending = backlog.tasks.filter((t) => t.status === "pending");
+        // A hand-edited backlog may contain a dependency loop: never let it crash the wave
+        for (const dropped of breakDependencyCycles(backlog.tasks)) {
+          logger.warn({ dropped }, "Removed a circular dependency from the backlog");
+        }
+        // Tasks found before the developer chose something else stay in the queue
+        const runnable = runnableTasks(backlog.tasks, this.config);
 
-        if (pending.length > 0) {
-          // A hand-edited backlog may contain a dependency loop: never let it crash the wave
-          for (const dropped of breakDependencyCycles(backlog.tasks)) {
-            logger.warn({ dropped }, "Removed a circular dependency from the backlog");
-          }
+        if (runnable.length > 0) {
           const scheduler = new DagScheduler({ maxParallelWorkers: workers });
-          await scheduler.runScheduler(backlog.tasks, executeTask);
+          await scheduler.runScheduler(backlog.tasks, executeTask, new Set(runnable.map((t) => t.id)));
           saveBacklog(this.tasksPath, backlog);
           if (this.stopRequested) break;
           continue;
         }
 
-        if (backlog.audit_passes >= maxPasses) {
+        if (countPasses(this.config.work, backlog) >= maxPasses) {
           this.stopReason =
             maxPasses === 1 ? "The only audit pass of this cycle is done" : `All ${maxPasses} audit passes of this cycle are done`;
           break;
         }
         // Give up early only after every lens had its turn and two passes in a row came back empty
-        if (auditsRanDry(backlog)) {
+        if (auditsRanDry(backlog, this.config.work)) {
           this.stopReason = "The last two audit passes found nothing left to improve";
           break;
         }
@@ -771,7 +796,7 @@ export class Orchestrator {
             break;
           }
           // Count the pass so a lens that cannot be answered does not block the others
-          backlog.audit_passes += 1;
+          this.countPass(backlog, audit.lens);
           saveBacklog(this.tasksPath, backlog);
           continue;
         }

@@ -20,6 +20,23 @@ project:
   #   - "backend/config/content-policy.js"
   #   - "frontend/legal.html"
 
+# What wet works on here. The menu of `wet` asks for the same things and saves the answers in
+# .wet/config.yaml, which wins over this section and is not seen by Git.
+work:
+  # everything, or a list of: bugs, security, tests, quality, performance, design, docs, ideas
+  focus: everything
+  # safe: change what is surely right, suggest the rest
+  # bold: also improve design and behaviour, in small commits that are easy to undo
+  # report: change nothing, every finding goes to the report
+  autonomy: safe
+  # Change only these files and folders (empty: the whole repository). Include the folder of the
+  # tests if you want tests: a change anywhere else is rejected.
+  paths: []
+  #   - "backend"
+  #   - "tests"
+  # What the agents should know or prefer, in your own words.
+  instructions: ""
+
 quality_gates:
   # true: detect the checks from the toolchain (package.json scripts, pyproject.toml, go.mod,
   # Cargo.toml) whenever `commands` is empty.

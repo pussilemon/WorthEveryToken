@@ -10,55 +10,83 @@ export function getWetDir(repoRoot: string): string {
   return path.resolve(repoRoot, ".wet");
 }
 
-export function loadConfig(configPathOrDir = "wet.config.yaml"): WetConfig {
-  const resolved = path.resolve(configPathOrDir);
-  let configFile = resolved;
-  let targetRoot = path.dirname(resolved);
+/** Choices made in the menu: private to this machine, hidden from Git, stronger than `wet.config.yaml`. */
+export function getLocalConfigPath(repoRoot: string): string {
+  return path.join(getWetDir(repoRoot), "config.yaml");
+}
 
-  if (fs.existsSync(resolved)) {
-    try {
-      const stat = fs.statSync(resolved);
-      if (stat.isDirectory()) {
-        targetRoot = resolved;
-        configFile = path.join(resolved, "wet.config.yaml");
-      }
-    } catch {
-      // Ignore
-    }
-  }
+type RawConfig = Record<string, any>;
 
-  if (!fs.existsSync(configFile)) {
-    const defaultConfig = ConfigSchema.parse({});
-    defaultConfig.project.root = targetRoot;
-    if (defaultConfig.quality_gates.auto_detect) {
-      defaultConfig.quality_gates.commands = autoDetectQualityGates(targetRoot);
-    }
-    return defaultConfig;
-  }
-
+/** Reads one configuration file ({} when there is none). A mistake in it is reported with the name of the file. */
+function readConfigFile(file: string): RawConfig {
+  if (!fs.existsSync(file)) return {};
   let parsed: any;
   try {
-    parsed = yaml.parse(fs.readFileSync(configFile, "utf-8"));
+    parsed = yaml.parse(fs.readFileSync(file, "utf-8"));
   } catch (err: any) {
-    throw new Error(`Cannot read ${configFile}: ${err?.message ?? String(err)}`);
+    throw new Error(`Cannot read ${file}: ${err?.message ?? String(err)}`);
   }
   // An invalid project config is an error, not a reason to run with defaults nobody asked for
   const result = ConfigSchema.safeParse(parsed ?? {});
   if (!result.success) {
     const issue = result.error.issues[0];
-    throw new Error(
-      `Invalid ${configFile}: ${issue ? `${issue.path.join(".") || "(root)"}: ${issue.message}` : "unknown error"}`
-    );
+    throw new Error(`Invalid ${file}: ${issue ? `${issue.path.join(".") || "(root)"}: ${issue.message}` : "unknown error"}`);
   }
-  const config = result.data;
+  return parsed ?? {};
+}
+
+const isSection = (value: unknown): value is RawConfig => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** `over` wins key by key; a list is replaced as a whole. */
+function mergeConfig(base: RawConfig, over: RawConfig): RawConfig {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    merged[key] = isSection(value) && isSection(merged[key]) ? mergeConfig(merged[key], value) : value;
+  }
+  return merged;
+}
+
+/**
+ * The configuration of a repository: `wet.config.yaml`, then what was chosen in the menu
+ * (`.wet/config.yaml`), then the defaults. Accepts the repository or the path of its file.
+ */
+export function loadConfig(configPathOrDir = "wet.config.yaml"): WetConfig {
+  const resolved = path.resolve(configPathOrDir);
+  const isDirectory = fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const targetRoot = isDirectory ? resolved : path.dirname(resolved);
+
+  const shared = readConfigFile(isDirectory ? path.join(resolved, "wet.config.yaml") : resolved);
+  const local = readConfigFile(getLocalConfigPath(targetRoot));
+  const merged = mergeConfig(shared, local);
+  // A private choice may protect more than the project's file does, never less
+  const protectedPaths = [...(shared.project?.protected_paths ?? []), ...(local.project?.protected_paths ?? [])];
+  if (protectedPaths.length > 0) merged.project = { ...merged.project, protected_paths: [...new Set(protectedPaths)] };
+
+  const config = ConfigSchema.parse(merged);
   if (!path.isAbsolute(config.project.root)) {
     config.project.root = path.resolve(targetRoot, config.project.root);
   }
-  const hasExplicitCommands = Array.isArray(parsed?.quality_gates?.commands) && parsed.quality_gates.commands.length > 0;
-  if (!hasExplicitCommands && config.quality_gates.auto_detect) {
+  if (config.quality_gates.commands.length === 0 && config.quality_gates.auto_detect) {
     config.quality_gates.commands = autoDetectQualityGates(config.project.root);
   }
   return config;
+}
+
+/** What was chosen in the menu for this repository ({} when nothing was). */
+export function loadLocalConfig(repoRoot: string): RawConfig {
+  return readConfigFile(getLocalConfigPath(repoRoot));
+}
+
+/** Changes the private configuration of a repository. The keys that are not named stay as they are. */
+export function saveLocalConfig(repoRoot: string, change: RawConfig): void {
+  const file = getLocalConfigPath(repoRoot);
+  const merged = mergeConfig(loadLocalConfig(repoRoot), change);
+  ConfigSchema.parse(merged);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const header =
+    "# What was chosen in the menu of `wet` for this repository, on this machine only.\n" +
+    "# It takes the place of the same keys of wet.config.yaml (protected_paths are added to them).\n";
+  writeFileAtomic(file, header + yaml.stringify(merged));
 }
 
 export function autoDetectQualityGates(projectRoot: string): QualityGateCommand[] {

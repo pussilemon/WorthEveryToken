@@ -7,6 +7,7 @@ import yaml from "yaml";
 import { loadConfig, autoDetectQualityGates, loadBacklog, getWetDir } from "./config/loader.js";
 import { Orchestrator, type WaveRunResult } from "./core/orchestrator.js";
 import { runManualSession } from "./core/manual-run.js";
+import { describeWork } from "./core/work-scope.js";
 import { loadMemory, setSuggestionStatus, updateMemory } from "./core/memory.js";
 import { GitManager } from "./git/git-manager.js";
 import { Reporter } from "./telemetry/reporter.js";
@@ -178,7 +179,9 @@ if (process.argv.length <= 2) {
         console.log(`✓ Successfully armed project: ${res.activeProject?.repoName ?? path.basename(root)}`);
       }
       console.log(`  Path: ${res.activeProject?.repoPath ?? root}`);
-      const gates = loadConfig(root).quality_gates.commands;
+      const config = loadConfig(root);
+      console.log(`  Works on: ${describeWork(config.work)} (change it with 'wet')`);
+      const gates = config.quality_gates.commands;
       if (gates.length > 0) {
         console.log(`  Quality gates: ${gates.map((g) => g.cmd).join(" · ")}`);
       } else {
@@ -235,7 +238,7 @@ if (process.argv.length <= 2) {
       try {
         const globalConfig = loadGlobalConfig();
         const root = resolveGitRoot(process.cwd());
-        const projectConfig = root && fs.existsSync(path.join(root, "wet.config.yaml")) ? loadConfig(root) : undefined;
+        const projectConfig = root ? loadConfig(root) : undefined;
         const adapter = getAdapter(globalConfig.provider, globalConfig, projectConfig);
         const topModel = adapter.getTopModelProfile(globalConfig);
         const usage = await adapter.probeUsage();
@@ -470,6 +473,7 @@ if (process.argv.length <= 2) {
           if (opts.dryRun) {
             const config = loadConfig(root);
             console.log("✓ Dry run: configuration and repository are ready.");
+            console.log(`  Works on: ${describeWork(config.work)}`);
             console.log(
               config.quality_gates.commands.length > 0
                 ? `  Quality gates: ${config.quality_gates.commands.map((g) => g.cmd).join(" · ")}`
@@ -502,6 +506,11 @@ if (process.argv.length <= 2) {
       if (project) {
         console.log(`Scheduled Project: ${project.repoName} — ${formatStatusLabel(project.status)}`);
         console.log(`  Path: ${project.repoPath}`);
+        try {
+          if (fs.existsSync(project.repoPath)) console.log(`  Works On: ${describeWork(loadConfig(project.repoPath).work)}`);
+        } catch (err: any) {
+          console.log(`  Works On: ${err.message}`);
+        }
         if (project.auditBranch) console.log(`  Audit Branch: ${project.auditBranch} (${project.auditPassCount} audit pass(es))`);
         if (project.lockedCycleResetAt) console.log(`  Cycle Resets: ${formatWhen(new Date(project.lockedCycleResetAt))}`);
         if (project.nextWakeAt) console.log(`  Next Wakeup: ${formatWhen(new Date(project.nextWakeAt))}`);
@@ -587,7 +596,10 @@ if (process.argv.length <= 2) {
         return;
       }
 
-      const reportPath = Reporter.saveReport({ auditBranch: backlog.audit_branch, backlog, provider: loadGlobalConfig().provider }, wetDir);
+      const reportPath = Reporter.saveReport(
+        { auditBranch: backlog.audit_branch, backlog, provider: loadGlobalConfig().provider, config: loadConfig(root) },
+        wetDir
+      );
 
       console.log(`✓ Report generated: ${reportPath}`);
       const content = fs.readFileSync(reportPath, "utf-8");
@@ -745,6 +757,7 @@ if (process.argv.length <= 2) {
         ok(`Armed project: ${project.repoName} — ${formatStatusLabel(project.status)}`);
         try {
           const projectConfig = loadConfig(project.repoPath);
+          ok(`Works on: ${describeWork(projectConfig.work)}`);
           const gates = projectConfig.quality_gates.commands;
           if (gates.length > 0) ok(`Quality gates: ${gates.map((g) => g.cmd).join(" · ")}`);
           else warn("No quality gate detected for the armed project: changes would not be verified automatically");

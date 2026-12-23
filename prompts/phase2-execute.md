@@ -24,6 +24,7 @@ After you finish, the orchestrator runs these quality gates and rejects the chan
 7. First verify the finding against the real code. If it is a false positive, already fixed, or impossible, change nothing and report BLOCKED.
 8. Never modify, move or delete the protected paths, which only a human may edit: {{PROTECTED_PATHS}}. A change to one of them is rejected. If the task cannot be done without touching one, change nothing and report BLOCKED.
 
+{{WORK_SCOPE}}
 ## Completion Protocol
 When finished and verified, end your answer with:
 <WET_DIGEST>

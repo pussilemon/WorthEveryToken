@@ -207,7 +207,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       logger.info({ project: project.repoName, archived }, "Starting this repository's cycle over, as asked");
     } else if (!project.lockedCycleResetAt) {
       // Just armed: the backlog on disk may be what is left of an earlier time it was
-      retireFinishedBacklog(project.repoPath, {
+      retireFinishedBacklog(projectConfig, {
         maxAuditPasses: globalConfig.execution.max_audit_passes_per_cycle,
         cycleStart: cycleStartOf(assessment)
       });

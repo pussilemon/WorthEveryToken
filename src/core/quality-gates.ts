@@ -159,7 +159,7 @@ export class QualityGatesRunner {
     deadlineAt?: Date,
     model?: string,
     extraFlags?: string[],
-    runOptions: { timeoutSec?: number; logDir?: string; maxTurns?: number; maxBudgetUsd?: number } = {}
+    runOptions: { timeoutSec?: number; logDir?: string; maxTurns?: number; maxBudgetUsd?: number; limits?: string } = {}
   ): Promise<AutoRepairOutcome> {
     let gateResult = await this.runAllGates(worktreePath);
     if (gateResult.passed) {
@@ -188,7 +188,8 @@ export class QualityGatesRunner {
         GATE_NAME: gateResult.failedGate?.name ?? "unknown",
         GATE_CMD: gateResult.failedGate?.cmd ?? "unknown",
         ERROR_OUTPUT: gateResult.errorOutput ?? "Unknown error",
-        GIT_DIFF: boundedDiff || "(no unstaged diff)"
+        GIT_DIFF: boundedDiff || "(no unstaged diff)",
+        LIMITS: runOptions.limits ?? ""
       });
 
       if (deadlineAt && deadlineAt.getTime() - Date.now() < 60_000) {

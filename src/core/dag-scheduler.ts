@@ -151,10 +151,13 @@ export class DagScheduler {
     }
   }
 
+  /** With `eligible` only those tasks are run: the others stay as they are, waiting. */
   public async runScheduler(
     tasks: Task[],
-    executeTask: (task: Task) => Promise<TaskExecutionOutcome>
+    executeTask: (task: Task) => Promise<TaskExecutionOutcome>,
+    eligible?: ReadonlySet<string>
   ): Promise<void> {
+    const mayRun = (t: Task): boolean => !eligible || eligible.has(t.id);
     const sorted = this.topologicalSort(tasks);
     const allTaskIds = new Set<string>(sorted.map((t) => t.id));
     const running = new Set<string>();
@@ -187,7 +190,7 @@ export class DagScheduler {
     const limit = pLimit(this.maxWorkers);
 
     const canRun = (t: Task): boolean => {
-      if (t.status !== "pending") return false;
+      if (t.status !== "pending" || !mayRun(t)) return false;
       if (running.has(t.id)) return false;
 
       // Check all dependencies are completed
@@ -279,13 +282,13 @@ export class DagScheduler {
         }
 
         // Check if finished
-        const pendingCount = sorted.filter((t) => t.status === "pending" || t.status === "in_progress").length;
+        const pendingCount = sorted.filter((t) => mayRun(t) && (t.status === "pending" || t.status === "in_progress")).length;
         if (pendingCount === 0 && activeCount === 0) {
           finishResolve();
         } else if (!launchedAny && activeCount === 0 && pendingCount > 0) {
           if (!stopScheduling) {
             logger.warn("Scheduler reached state with no runnable tasks but pending tasks remain");
-            for (const t of sorted.filter((task) => task.status === "pending")) {
+            for (const t of sorted.filter((task) => mayRun(task) && task.status === "pending")) {
               t.status = "skipped";
               t.failure_reason = "Unmet dependency or lock starvation";
             }

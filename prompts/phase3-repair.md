@@ -13,4 +13,5 @@ Fix ONLY the root cause of the failure without weakening tests, deleting asserti
 ```
 
 Apply the minimal fix to make the gate pass. Do NOT commit.
+{{LIMITS}}
 End with `<WET_EXIT_SIGNAL status="DONE"/>` or `<WET_EXIT_SIGNAL status="BLOCKED" reason="..."/>`.

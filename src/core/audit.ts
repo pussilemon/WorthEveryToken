@@ -12,56 +12,6 @@ import { extractBalancedJson } from "../adapters/agent-adapter.js";
 import type { KnownFindings } from "./memory.js";
 import { normalizeTitle } from "./similarity.js";
 
-/**
- * Phase 1 looks at the project through one "lens" per pass, so that a whole quota cycle covers
- * every point of view (correctness, reliability, product/UX...) instead of repeating one audit.
- */
-export interface AuditLens {
-  id: string;
-  name: string;
-  focus: string;
-}
-
-export const AUDIT_LENSES: AuditLens[] = [
-  {
-    id: "correctness",
-    name: "Correctness & Security",
-    focus: [
-      "Hidden bugs, wrong results, unhandled edge cases and off-by-one errors.",
-      "Race conditions, resource/memory leaks, missing cleanup, unsafe concurrency.",
-      "Error handling: swallowed errors, missing validation of external input, crashes on bad data.",
-      "Security: injection, path traversal, unsafe deserialization, auth flaws, leaked secrets."
-    ].join("\n")
-  },
-  {
-    id: "reliability",
-    name: "Tests & Maintainability",
-    focus: [
-      "Critical business logic without unit/integration tests; regressions that no test would catch.",
-      "Weak or misleading tests (assert nothing, depend on timing, over-mocked).",
-      "Strict typing and lint violations, unsafe casts, dead code, duplicated logic.",
-      "High-leverage tech debt that makes the next change risky; confusing or missing documentation of non-obvious behaviour."
-    ].join("\n")
-  },
-  {
-    id: "product",
-    name: "Product Logic, UX & Performance",
-    focus: [
-      "Logic and flow from the user's point of view: inconsistent behaviour, confusing states, features that do not do what their name promises.",
-      "User interface and experience: unclear messages, missing feedback/empty/error states, accessibility problems, awkward CLI/API ergonomics.",
-      "Performance: needless work, N+1 patterns, blocking calls, unbounded growth.",
-      "Developer experience, architecture and missing capabilities that would make the project clearly better."
-    ].join("\n")
-  }
-];
-
-/** Lens used by a given 1-based audit pass. Later rounds revisit the same lenses more deeply. */
-export function lensForPass(pass: number): AuditLens & { round: number } {
-  const index = Math.max(0, pass - 1);
-  const lens = AUDIT_LENSES[index % AUDIT_LENSES.length]!;
-  return { ...lens, round: Math.floor(index / AUDIT_LENSES.length) + 1 };
-}
-
 const CATEGORY_ALIASES: Record<string, TaskCategory> = {
   bugs: "bug",
   bugfix: "bug",
@@ -187,6 +137,8 @@ export interface ParseAuditOptions {
   lens?: string;
   /** What earlier passes and cycles found: repetitions are dropped */
   known?: Pick<KnownFindings, "match">;
+  /** Why wet may not change these files itself (null when it may): such a task is kept as a suggestion */
+  refuse?: (files: string[]) => string | null;
 }
 
 const pad = (n: number): string => String(n).padStart(3, "0");
@@ -264,9 +216,11 @@ export function parseAuditOutput(output: string, options: ParseAuditOptions = {}
 
     // Work that cannot be scoped to concrete files, or that is too large to be atomic, is not safe
     // to run unattended: keep the idea as a suggestion for the developer.
-    if (targetFiles.length === 0 || complexity === "large") {
-      pushSuggestion(raw, "unscoped task");
-      notes.push(`Converted task "${title}" into a suggestion (${targetFiles.length === 0 ? "no target files" : "too large"})`);
+    // The same goes for what the developer does not let wet change.
+    const reason = targetFiles.length === 0 ? "no target files" : complexity === "large" ? "too large" : options.refuse?.(targetFiles);
+    if (reason) {
+      pushSuggestion(raw, "task");
+      notes.push(`Converted task "${title}" into a suggestion (${reason})`);
       continue;
     }
     const description = clip(String(raw.description ?? "").trim() || title, 4000);

@@ -149,6 +149,7 @@ describe("wet command line", () => {
       const armed = await wet(["arm"], path.join(repo, "src"));
       expect(armed.exitCode).toBe(0);
       expect(armed.stdout).toContain(`✓ Successfully armed project: ${path.basename(repo)}`);
+      expect(armed.stdout).toContain("Works on: Everything");
       expect(armed.stdout).toContain(`Path: ${repo}`);
       expect(armed.stdout).toContain("Quality gates: npm test");
       // Quick commands print their result and nothing else
@@ -343,6 +344,7 @@ describe("wet command line", () => {
 
       const status = await wet(["status"]);
       expect(status.stdout).toContain(`Scheduled Project: ${path.basename(repo)} — armed (waiting for the right moment)`);
+      expect(status.stdout).toContain("  Works On: Everything · fixes what is surely right, suggests the rest");
       expect(status.stdout).toMatch(/Last read .* \(source: cli_probe\):/);
       expect(status.stdout).toMatch(/- \[weekly_all\] cycle 7d · account · used 40%/);
       expect(status.stdout).toContain("Burn rate: ~10% of the cycle per rolling window (preset)");

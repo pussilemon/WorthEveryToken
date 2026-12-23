@@ -70,6 +70,8 @@ export function formatHeaderBanner(options: {
   model: string;
   usage?: UsageSnapshot | null;
   activeProject?: ActiveProject | null;
+  /** What wet was asked to work on in that project (describeWork) */
+  work?: string | null;
   watcher?: WatcherServiceStatus | null;
   plan?: WavePlan | null;
   topologyType?: QuotaTopologyType | null;
@@ -108,6 +110,7 @@ export function formatHeaderBanner(options: {
           : pc.yellow(label);
     lines.push(`  ${pc.bold("Project:")}     ${pc.bold(options.activeProject.repoName)} [${statusColor}]`);
     lines.push(`              ${pc.dim(options.activeProject.repoPath)}`);
+    if (options.work) lines.push(`  ${pc.bold("Works on:")}    ${options.work}`);
     if (options.activeProject.lastRunError) {
       lines.push(`              ${pc.red(`Last error: ${options.activeProject.lastRunError.slice(0, 160)}`)}`);
     }

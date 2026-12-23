@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Backlog, Memory, RememberedSuggestion, Suggestion } from "../config/schema.js";
-import { AUDIT_LENSES } from "../core/audit.js";
+import type { Backlog, Memory, RememberedSuggestion, Suggestion, WetConfig } from "../config/schema.js";
 import { loadMemory } from "../core/memory.js";
+import { describeWork, lensHistory, lensName, runnableTasks } from "../core/work-scope.js";
 import { writeFileAtomic } from "../utils/fs.js";
 
 export interface ReportData {
@@ -10,6 +10,8 @@ export interface ReportData {
   /** `last_wave` tells how the last wave ended */
   backlog: Backlog;
   provider?: string;
+  /** What wet was asked to work on */
+  config?: Pick<WetConfig, "work" | "project">;
   /** What is remembered of this and earlier cycles (saveReport reads it from the output directory) */
   memory?: Memory;
 }
@@ -26,7 +28,8 @@ const IMPACT_ORDER: Record<Suggestion["impact"], number> = { high: 0, medium: 1,
 
 export class Reporter {
   public static generateMarkdown(data: ReportData): string {
-    const { auditBranch, backlog, provider } = data;
+    const { auditBranch, backlog, provider, config } = data;
+    const work = config?.work;
     const totalCostUsd = backlog.tasks.reduce((sum, t) => sum + (t.metrics?.estimated_cost_usd ?? 0), backlog.audit_cost_usd ?? 0);
 
     const completed = backlog.tasks.filter((t) => t.status === "completed");
@@ -42,12 +45,13 @@ export class Reporter {
     ].sort(byImpact);
     const stillOpen = (remembered ?? []).filter((s) => s.status === "open" && s.cycle !== backlog.generated_at).sort(byImpact);
     const solved = (thisCycle ?? []).filter((s) => s.status === "done");
-    const lensNames = Array.from({ length: backlog.audit_passes ?? 0 }, (_, i) => AUDIT_LENSES[i % AUDIT_LENSES.length]!.name);
+    const lensNames = lensHistory(backlog).map(lensName);
 
     let md = `# WorthEveryToken (wet) Autonomous Audit Execution Report\n\n`;
     md += `## 1. Executive Summary\n\n`;
     md += `- **Audit Branch:** \`${auditBranch}\` (started from \`${backlog.base_branch}\`)\n`;
     if (provider) md += `- **Provider:** ${provider}\n`;
+    if (work) md += `- **Asked To Work On:** ${cell(describeWork(work))}\n`;
     if (backlog.last_wave) {
       md += `- **Last Wave Duration:** ${(backlog.last_wave.duration_ms / 60_000).toFixed(1)} minutes\n`;
       md += `- **Termination Reason:** **${backlog.last_wave.stop_reason}**\n`;
@@ -110,8 +114,11 @@ export class Reporter {
     if (suggestions.length === 0) {
       md += `*No suggestions were raised.*\n\n`;
     } else {
-      md += `Improvements the audit considers valuable but that are not safe to apply unattended `;
-      md += `(UI/UX, product logic, architecture, larger refactors). Nothing below was changed in the code.\n\n`;
+      md +=
+        work?.autonomy === "report"
+          ? `Everything the audit found: wet was asked to report and to change nothing.\n\n`
+          : `Improvements the audit considers valuable but that are not safe to apply unattended ` +
+            `(UI/UX, product logic, architecture, larger refactors). Nothing below was changed in the code.\n\n`;
       for (const s of suggestions) {
         md += `### ${s.id} · ${s.title}\n\n`;
         md += `- **Area:** ${s.area} | **Impact:** ${s.impact} | **Effort:** ${s.effort}\n`;
@@ -142,7 +149,9 @@ export class Reporter {
 
     md += `## 5. Quality Gates\n\n`;
     const baseline = backlog.gates_baseline ?? [];
-    if (baseline.length === 0) {
+    if (baseline.length === 0 && work?.autonomy === "report") {
+      md += `*Nothing was changed, so there was nothing to verify.*\n\n`;
+    } else if (baseline.length === 0) {
       md += `*No quality gate was configured or detected: changes were not verified automatically. Review them with extra care.*\n\n`;
     } else {
       for (const g of baseline) {
@@ -157,8 +166,9 @@ export class Reporter {
     if (pending.length === 0) {
       md += `*No task is waiting.*\n\n`;
     } else {
+      const runnable = new Set(config ? runnableTasks(backlog.tasks, config) : pending);
       for (const t of pending) {
-        md += `- \`${t.id}\` (${t.severity}, ${t.category}) ${cell(t.title)}\n`;
+        md += `- \`${t.id}\` (${t.severity}, ${t.category}) ${cell(t.title)}${runnable.has(t) ? "" : " (waits: not part of what wet was asked to do)"}\n`;
       }
       md += `\n`;
     }
