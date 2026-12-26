@@ -50,7 +50,7 @@ describe("QualityGatesRunner & Auto-Repair Loop", () => {
   it("handles quoted arguments and stops on first failing gate truncating to last 120 lines", async () => {
     const runner = new QualityGatesRunner([
       { name: "quoted", cmd: 'node -e "console.log(\'hello quoted world\')"' },
-      { name: "noisy-fail", cmd: 'node -e "for(let i=1;i<=200;i++) console.log(\'LINE_\'+i); process.exit(1)"' },
+      { name: "noisy-fail", cmd: 'node -e "for(let i=1;i<=200;i++) console.log(\'LINE_\'+i); process.exitCode=1"' },
       { name: "skipped-after", cmd: 'node -e "process.exit(0)"' }
     ]);
 

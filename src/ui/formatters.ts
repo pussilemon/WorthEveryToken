@@ -254,13 +254,13 @@ export function formatTable(rows: Array<Record<string, string | number>>, maxCel
   return [pc.bold(line(columns)), pc.dim(widths.map((w) => "─".repeat(w)).join("  ")), ...cells.map(line)].join("\n");
 }
 
-/** The week at a glance: when wet may work (█) and the time left to the user (·). */
+/** The week at a glance: when wet may work (█), the hours it shares (▒) and the time left to the user (·). */
 export function formatWorkHoursPreview(hours: WorkHours): string {
   const [axis, ...days] = renderWorkWeek(hours);
   return [
     pc.dim(axis!),
-    ...days.map((line) => line.slice(0, 5) + line.slice(5).replace(/█+/g, (m) => pc.green(m)).replace(/·+/g, (m) => pc.dim(m))),
-    `${pc.green("█")} wet may work   ${pc.dim("·")} left to you`,
+    ...days.map((line) => line.slice(0, 5) + line.slice(5).replace(/█+/g, (m) => pc.green(m)).replace(/▒+/g, (m) => pc.yellow(m)).replace(/·+/g, (m) => pc.dim(m))),
+    `${pc.green("█")} wet may work   ${days.some((line) => line.includes("▒")) ? `${pc.yellow("▒")} shared with you   ` : ""}${pc.dim("·")} left to you`,
     pc.dim(describeWorkHours(hours))
   ].join("\n");
 }

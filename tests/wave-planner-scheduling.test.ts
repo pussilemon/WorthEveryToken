@@ -369,4 +369,70 @@ describe("execution plan with per-model caps", () => {
     expect(topology.pools!.map((p) => p.primary?.id)).toEqual(["weekly_all", "weekly_all"]);
     expect(plan(topology, "2026-12-10T02:00:00Z").action).toBe("QUOTA_ALREADY_BURNED");
   });
+
+  describe("with hours shared with the user", () => {
+    // Sunday: own hours until 06:00 and in the last 3h before the reset at 18:00, shared in between
+    const SHARED = WorkHoursSchema.parse({
+      weekdays: ["21:00-09:00"],
+      weekend: ["21:00-06:00"],
+      anytime_before_reset_hours: 3,
+      shared: { weekend: ["06:00-15:00"], window_pct: 50 }
+    });
+    const sunday = (time: string) => `2026-12-27T${time}:00.000Z`;
+    const waves = (p: ReturnType<typeof computeExecutionPlan>) =>
+      p.timeline.map((w) => [w.plannedStartAt.toISOString(), w.estimatedBurnPct, w.due ?? false]);
+    const planAt = (time: string, weekly: number, sub: number, subReset: string | null, pctPerWindow = 10) =>
+      computeExecutionPlan({
+        topology: classifyTopology([
+          bucket({ id: "sub", role: "sub_window", durationHours: 5, usedPct: sub, resetAt: subReset && sunday(subReset) }),
+          bucket({ id: "weekly", usedPct: weekly, resetAt: sunday("18:00") })
+        ]),
+        calibration: { primaryPctPerSubWindow: pctPerWindow },
+        config: { timezone: "UTC", workHours: SHARED },
+        now: new Date(sunday(time))
+      });
+
+    it("fills only its part of each window, and the rest once the hours are its own again", () => {
+      const plan = planAt("06:00", 30, 0, null);
+      expect(plan.action).toBe("START_WAVE_NOW");
+      expect(waves(plan)).toEqual([
+        [sunday("06:00"), 5, true],
+        // 11:02-13:32 up to half of the window, then again from 15:00 to its end at 16:02
+        [sunday("11:02"), 7.1, false],
+        [sunday("16:04"), 3.2, false]
+      ]);
+      expect(plan.timeline[0]!.endAt?.toISOString()).toBe(sunday("08:30"));
+      expect(plan.timeline[1]!.endAt?.toISOString()).toBe(sunday("16:02"));
+    });
+
+    it("waits when the window is used up to its part, whoever used it", () => {
+      const nextWindow = planAt("09:00", 40, 55, "11:00");
+      expect(nextWindow.action).toBe("START_WAVE_NOW");
+      expect(waves(nextWindow)[0]).toEqual([sunday("11:02"), 7.1, false]);
+      // The window outlives the shared hours, and even the reset: the rest of it is used from 15:00
+      const sameWindow = planAt("14:00", 40, 60, "18:30");
+      expect(sameWindow.action).toBe("START_WAVE_NOW");
+      expect(waves(sameWindow)).toEqual([[sunday("15:00"), 4, false]]);
+    });
+
+    it("leaves the same part of the cycle quota, by the measured size of a window", () => {
+      // One window is worth 30 points: 15 of the last ones stay with the user until 15:00
+      const plan = planAt("06:00", 78, 0, null, 30);
+      expect(waves(plan)).toEqual([
+        [sunday("06:00"), 6, true],
+        [sunday("15:00"), 15, false]
+      ]);
+      expect(waves(planAt("11:00", 85, 0, null, 30))[0]).toEqual([sunday("15:00"), 14, false]);
+    });
+
+    it("does not count where there is no rolling window to share", () => {
+      const plan = computeExecutionPlan({
+        topology: classifyTopology([bucket({ id: "weekly", usedPct: 30, resetAt: sunday("18:00") })]),
+        calibration: { primaryPctPerSubWindow: 10, primaryPctPerHour: 4 },
+        config: { timezone: "UTC", workHours: SHARED },
+        now: new Date(sunday("10:00"))
+      });
+      expect(plan.timeline[0]!.plannedStartAt.toISOString()).toBe(sunday("15:00"));
+    });
+  });
 });

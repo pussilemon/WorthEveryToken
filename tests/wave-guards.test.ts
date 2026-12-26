@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { createWaveGuards } from "../src/scheduler/wave-guards.js";
 import { GlobalConfigSchema } from "../src/config/schema.js";
@@ -117,6 +120,31 @@ describe("wave guards", () => {
     weekly = 99.5;
     await eager.guards.refresh(true);
     expect((await eager.guards.onBeforeTaskCheck()).outcome).toBe("TARGET_REACHED");
+  });
+
+  it("leaves the user a part of the window, and of the cycle quota, in the shared hours", async () => {
+    const repoPath = fs.mkdtempSync(path.join(os.tmpdir(), "wet-shared-"));
+    const allDay = ["00:00-24:00"];
+    const shared = GlobalConfigSchema.parse({
+      provider: "custom",
+      schedule: { work_hours: { weekdays: [], weekend: [], anytime_before_reset_hours: 3, shared: { weekdays: allDay, weekend: allDay, window_pct: 50 } } }
+    });
+    const check = (params: { weekly?: number; sub?: number; weeklyResetInHours?: number }) =>
+      guardsFor({ ...params, extra: { globalConfig: shared, repoPath, activityGuard: true, pctPerWindow: 20 } }).guards.onBeforeTaskCheck();
+    try {
+      expect(await check({ sub: 49 })).toEqual({ allowed: true });
+      // Not a rate limit: the wave must be able to go on in the same window later
+      const full = await check({ sub: 50 });
+      expect(full).toMatchObject({ allowed: false, outcome: "YIELDED_TO_USER" });
+      expect(full.reason).toContain("rolling window at 50.0%, from 50% on it is left to you");
+      // Half a window is worth 10 points of the cycle: from 89% on (target 99%) they are the user's
+      expect((await check({ weekly: 88 })).allowed).toBe(true);
+      expect((await check({ weekly: 89 })).reason).toContain("cycle quota at 89.0%, from 89.0% on it is left to you");
+      // In the last hours before the reset nothing is held back
+      expect((await check({ sub: 80, weekly: 95, weeklyResetInHours: 2 })).allowed).toBe(true);
+    } finally {
+      fs.rmSync(repoPath, { recursive: true, force: true });
+    }
   });
 
   it("uses the figures the provider reports while it works", async () => {

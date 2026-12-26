@@ -6,6 +6,8 @@ import {
   latestStartWithWork,
   nextWorkStart,
   previousWorkMoment,
+  sharedCycleLimit,
+  withoutShared,
   workIntervals,
   workTimeBetween,
   type Interval
@@ -123,9 +125,67 @@ const HOUR_MS = 60 * MINUTE_MS;
 /** A rolling window that has just reset is used two minutes later, never on the dot */
 const WINDOW_RESET_GRACE_MS = 2 * MINUTE_MS;
 
-/** The working time from `from` to `to`, as intervals (any time when no working hours are set). */
-function workIntervalsFor(config: Partial<WavePlannerConfig>, from: Date, to: Date, expiryAt: Date | null): Interval[] {
-  return workIntervals(from, to, config.workHours ?? ANY_TIME, config.timezone ?? "local", expiryAt);
+/**
+ * The working time from `from` to `to`, as intervals (any time when no working hours are set).
+ * Shared hours count only where there is a rolling window to leave a part of.
+ */
+function workIntervalsFor(
+  config: Partial<WavePlannerConfig>,
+  from: Date,
+  to: Date,
+  expiryAt: Date | null,
+  includeShared = false
+): Interval[] {
+  const hours = config.workHours ?? ANY_TIME;
+  return workIntervals(from, to, includeShared ? hours : withoutShared(hours), config.timezone ?? "local", expiryAt);
+}
+
+/** Working time in which the rolling window may only be filled up to `limitShare`. */
+interface SharedTime {
+  /** The hours in which the whole window may be used */
+  own: Interval[];
+  limitShare: number;
+  /** What may be burned of the cycle quota before the shared part stops (see sharedCycleLimit) */
+  cycleRoomPct: number;
+}
+
+/**
+ * What one window can burn when part of its working time is shared with the user: in the shared part
+ * only until the window is used up to the limit, afterwards again as far as the window goes.
+ */
+function burnWithSharedTime(params: {
+  start: number;
+  end: number;
+  intervals: Interval[];
+  shared: SharedTime;
+  usedShare: number;
+  /** Already planned for the waves before this one; null when only the capacity matters */
+  plannedPct: number | null;
+  pctPerWindow: number;
+  pctPerWorkHour: number;
+}): { canBurn: number; startAt: number; pieces: Array<{ start: number; burn: number }> } {
+  const { start, end, intervals, shared, pctPerWindow, pctPerWorkHour } = params;
+  // Cut the working time where shared and own hours meet
+  const edges = new Set<number>([start, end]);
+  for (const { start: from, end: to } of [...intervals, ...shared.own]) for (const t of [from, to]) if (t > start && t < end) edges.add(t);
+  const cuts = [...edges].sort((a, b) => a - b);
+
+  let used = params.usedShare * pctPerWindow;
+  const usedBefore = used;
+  const pieces: Array<{ start: number; burn: number }> = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const from = cuts[i]!;
+    const to = cuts[i + 1]!;
+    if (workTimeBetween(intervals, from, to) === 0) continue;
+    const own = workTimeBetween(shared.own, from, to) > 0;
+    const room = own || params.plannedPct === null ? Number.POSITIVE_INFINITY : shared.cycleRoomPct - params.plannedPct - (used - usedBefore);
+    const limit = own ? pctPerWindow : pctPerWindow * shared.limitShare;
+    const burn = Math.min((pctPerWorkHour * (to - from)) / HOUR_MS, Math.max(0, limit - used), Math.max(0, room));
+    if (burn < 0.05) continue;
+    used += burn;
+    pieces.push({ start: from, burn });
+  }
+  return { canBurn: pieces.reduce((sum, piece) => sum + piece.burn, 0), startAt: pieces[0]?.start ?? start, pieces };
 }
 
 interface WaveSimulation {
@@ -133,6 +193,20 @@ interface WaveSimulation {
   /** What the waves planned can burn at most, whatever is left of the quota */
   capacityPct: number;
   plannedPct: number;
+}
+
+function describeWave(waveIndex: number, startMs: number, endMs: number, busyMs: number, burnPct: number): WaveTimelineEntry {
+  const plannedStartAt = new Date(startMs);
+  const endAt = new Date(endMs);
+  const estimatedBurnPct = Number(burnPct.toFixed(1));
+  return {
+    waveIndex,
+    plannedStartAt,
+    endAt,
+    workHours: Number((busyMs / HOUR_MS).toFixed(1)),
+    estimatedBurnPct,
+    description: `Wave ${waveIndex}: ${formatWhen(plannedStartAt)} → ${formatWhen(endAt)} (burn ~${estimatedBurnPct}%)`
+  };
 }
 
 /**
@@ -151,6 +225,7 @@ function simulateWaves(params: {
   windowInProgress: { endsAt: number; usedShare: number } | null;
   /** Share of a window from which no new work starts */
   stopShare?: number;
+  shared?: SharedTime | null;
   /** Stop planning once this much is planned */
   burnLimit: number;
 }): WaveSimulation {
@@ -167,24 +242,47 @@ function simulateWaves(params: {
     const windowEnd = inProgress ? windowInProgress.endsAt : start + windowMs;
     const spent = inProgress && windowInProgress.usedShare >= (params.stopShare ?? 1);
     const share = inProgress && !spent ? Math.max(0, 1 - windowInProgress.usedShare) : spent ? 0 : 1;
-    const workMs = workTimeBetween(intervals, start, Math.min(windowEnd, hardStop));
-    const canBurn = Math.min(pctPerWindow * share, (pctPerWorkHour * workMs) / HOUR_MS);
+    const until = Math.min(windowEnd, hardStop);
+    const workMs = workTimeBetween(intervals, start, until);
+    const sharedBurn =
+      params.shared && workTimeBetween(params.shared.own, start, until) < workMs
+        ? burnWithSharedTime({
+            start,
+            end: until,
+            intervals,
+            shared: params.shared,
+            usedShare: 1 - share,
+            plannedPct: Number.isFinite(burnLimit) ? plannedPct : null,
+            pctPerWindow,
+            pctPerWorkHour
+          })
+        : null;
+    if (sharedBurn && !inProgress && sharedBurn.canBurn >= 0.05 && sharedBurn.startAt > start) {
+      // Nothing to do yet: the clock of a new window only starts with the first work in it
+      start = sharedBurn.startAt;
+      continue;
+    }
+    const canBurn = sharedBurn ? sharedBurn.canBurn : Math.min(pctPerWindow * share, (pctPerWorkHour * workMs) / HOUR_MS);
 
-    if (canBurn >= 0.05) {
+    if (sharedBurn && canBurn >= 0.05) {
+      const burn = Math.min(canBurn, burnLimit - plannedPct);
+      let left = burn;
+      let endAt = sharedBurn.startAt;
+      for (const piece of sharedBurn.pieces) {
+        if (left <= 0) break;
+        const part = Math.min(left, piece.burn);
+        endAt = piece.start + (part / pctPerWorkHour) * HOUR_MS;
+        left -= part;
+      }
+      waves.push(describeWave(waves.length + 1, sharedBurn.startAt, endAt, (burn / pctPerWorkHour) * HOUR_MS, burn));
+      capacityPct += canBurn;
+      plannedPct += burn;
+    } else if (canBurn >= 0.05) {
       const burn = Math.min(canBurn, burnLimit - plannedPct);
       // A wave that only has to burn part of what it could ends earlier
       const busyMs = canBurn > 0 ? workMs * (burn / canBurn) : 0;
       const endAt = addWorkTime(intervals, start, busyMs) ?? Math.min(windowEnd, hardStop);
-      const startAt = new Date(start);
-      const rounded = Number(burn.toFixed(1));
-      waves.push({
-        waveIndex: waves.length + 1,
-        plannedStartAt: startAt,
-        endAt: new Date(endAt),
-        workHours: Number((busyMs / HOUR_MS).toFixed(1)),
-        estimatedBurnPct: rounded,
-        description: `Wave ${waves.length + 1}: ${formatWhen(startAt)} → ${formatWhen(new Date(endAt))} (burn ~${rounded}%)`
-      });
+      waves.push(describeWave(waves.length + 1, start, endAt, busyMs, burn));
       capacityPct += canBurn;
       plannedPct += burn;
     }
@@ -355,7 +453,15 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
     // Never faster than the windows allow; an agent measured slower needs more hours of work
     const capPerHour = pctPerWindow / wSubHours;
     const pctPerWorkHour = Math.max(0.1, Math.min(capPerHour, calibration.primaryPctPerHour ?? capPerHour));
-    const intervals = workIntervalsFor(input.config, now, hardStopAt, primaryResetAt);
+    const intervals = workIntervalsFor(input.config, now, hardStopAt, primaryResetAt, true);
+    const sharedHours = input.config.workHours?.shared;
+    const shared: SharedTime | null = sharedHours
+      ? {
+          own: workIntervalsFor(input.config, now, hardStopAt, primaryResetAt),
+          limitShare: sharedHours.window_pct / 100,
+          cycleRoomPct: sharedCycleLimit(targetBurn, sharedHours.window_pct, pctPerWindow) - primary.usedPct
+        }
+      : null;
 
     // A reading whose window reset has already passed is stale: that window is fresh again.
     const subStale = sub.resetAt !== null && Date.parse(sub.resetAt) <= now.getTime();
@@ -371,6 +477,7 @@ export function computeExecutionPlan(input: ExecutionPlanInput): WavePlan {
         pctPerWorkHour,
         windowInProgress: subReset ? { endsAt: subReset.getTime(), usedShare: subUsedPct / 100 } : null,
         stopShare: subStopPct / 100,
+        shared,
         burnLimit
       });
 

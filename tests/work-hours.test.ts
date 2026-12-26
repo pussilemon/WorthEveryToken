@@ -5,6 +5,8 @@ import {
   addWorkTime,
   describeWorkHours,
   isWorkTime,
+  sharedLimitAt,
+  withoutShared,
   latestStartWithWork,
   nextWorkStart,
   parseRangeList,
@@ -106,6 +108,31 @@ describe("working hours", () => {
     expect(() => parseRangeList("25:00-01:00")).toThrow();
     expect(() => parseRangeList("10:00-10:00")).toThrow();
     expect(() => parseRangeList("nights")).toThrow();
+  });
+
+  it("can be shared with the user, up to a part of the rolling window", () => {
+    const hours = WorkHoursSchema.parse({
+      weekdays: ["21:00-09:00"],
+      weekend: ["21:00-06:15"],
+      anytime_before_reset_hours: 3,
+      shared: { weekend: ["06:15-15:00"] }
+    });
+    const sunday = (time: string) => new Date(`2026-12-27T${time}:00Z`);
+    // Both kinds are working time, only the shared one has a limit
+    expect([sunday("06:00"), sunday("06:15"), sunday("14:59"), sunday("15:00")].map((at) => isWorkTime(at, hours, "UTC"))).toEqual([true, true, true, false]);
+    expect([sunday("06:00"), sunday("06:15"), sunday("14:59"), sunday("15:00")].map((at) => sharedLimitAt(at, hours, "UTC"))).toEqual([null, 50, 50, null]);
+    // Close to the reset the whole window is wet's again; on a weekday nothing is shared
+    expect(sharedLimitAt(sunday("14:30"), hours, "UTC", 2.5)).toBeNull();
+    expect(isWorkTime(new Date("2026-12-28T10:00:00Z"), hours, "UTC")).toBe(false);
+
+    expect(isWorkTime(sunday("10:00"), withoutShared(hours), "UTC")).toBe(false);
+    const day = [sunday("00:00"), sunday("20:00")] as const;
+    expect(workIntervals(...day, hours, "UTC").map((i) => [iso(i.start), iso(i.end)])).toEqual([["2026-12-27T00:00:00.000Z", "2026-12-27T15:00:00.000Z"]]);
+    expect(describeWorkHours(hours)).toContain("shared, up to 50% of a window: weekdays never, weekend 06:15-15:00");
+    const week = renderWorkWeek(hours);
+    expect(week.at(-1)).toBe(`Sun  ${"█".repeat(13)}${"▒".repeat(17)}${"·".repeat(12)}${"█".repeat(6)}`);
+    expect(week[1]).not.toContain("▒");
+    expect(() => WorkHoursSchema.parse({ shared: { window_pct: 100 } })).toThrow();
   });
 
   it("replace the quiet hours of older configurations", () => {

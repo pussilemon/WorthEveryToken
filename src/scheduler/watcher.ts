@@ -15,6 +15,7 @@ import { poolForModel } from "./quota-topology.js";
 import { retireFinishedBacklog } from "../core/cycle.js";
 import { createWaveGuards } from "./wave-guards.js";
 import { CycleGuard } from "./cycle-guard.js";
+import { sharedLimitAt } from "./work-hours.js";
 import { checkUserActivity } from "./activity-guard.js";
 import { loadConfig, getWetDir, loadBacklog, archiveBacklog } from "../config/loader.js";
 import { Orchestrator, type WaveRunResult } from "../core/orchestrator.js";
@@ -293,11 +294,14 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
     const nextWave = plan.timeline[0];
     if (!options.ignoreActivity && nextWave && !nextWave.due && nextWave.plannedStartAt.getTime() > now.getTime()) {
       // Working hours: the schedule itself says when the next wave may start
+      const sharedLimit = sharedLimitAt(now, globalConfig.schedule.work_hours, globalConfig.schedule.timezone, hoursUntilReset);
       return finish(
         {
           executed: false,
           action: "WAIT_WORKING_HOURS",
-          reason: `Outside the working hours: the next wave is planned for ${formatWhen(nextWave.plannedStartAt)}`
+          reason: `${
+            sharedLimit !== null ? `Shared hours: ${100 - sharedLimit}% of a rolling window is left to you` : "Outside the working hours"
+          }: the next wave is planned for ${formatWhen(nextWave.plannedStartAt)}`
         },
         { status: "armed", nextWakeAt: nextWave.plannedStartAt.toISOString() }
       );
@@ -338,6 +342,7 @@ export async function runWatchTick(options: WatchTickOptions = {}): Promise<Watc
       hardStopAt: plan.hardStopAt,
       lockedCycleResetAt: lockedResetAt,
       cyclePeakUsedPct: peakUsedPct,
+      pctPerWindow: assessment.rate,
       shouldStop: () => userStopRequest(repoPath),
       ...(options.probeIntervalMs !== undefined ? { probeIntervalMs: options.probeIntervalMs } : {})
     });

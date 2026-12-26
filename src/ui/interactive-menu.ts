@@ -218,7 +218,13 @@ export async function chooseWorkHours(params: {
     });
     if (p.isCancel(anytime)) return null;
 
-    const hours = WorkHoursSchema.parse({ weekdays, weekend, anytime_before_reset_hours: anytime });
+    // The shared hours are set in the configuration file only: choosing the others must not lose them
+    const hours = WorkHoursSchema.parse({
+      weekdays,
+      weekend,
+      anytime_before_reset_hours: anytime,
+      ...(current.shared ? { shared: current.shared } : {})
+    });
     p.note(formatWorkHoursPreview(hours), "Your week");
     if (params.usage) {
       const { plan } = assessSchedule({

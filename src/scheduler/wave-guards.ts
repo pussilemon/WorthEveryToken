@@ -5,6 +5,7 @@ import { classifyTopology, poolForModel, restrictToModel } from "./quota-topolog
 import { findCycleBucket } from "./planning.js";
 import { CycleGuard } from "./cycle-guard.js";
 import { checkUserActivity } from "./activity-guard.js";
+import { sharedCycleLimit, sharedLimitAt } from "./work-hours.js";
 import { logger } from "../utils/logger.js";
 
 export interface WaveGuardOptions {
@@ -24,6 +25,8 @@ export interface WaveGuardOptions {
   preResetHardStop?: boolean;
   lockedCycleResetAt?: Date | null;
   cyclePeakUsedPct?: number | null;
+  /** How much of the cycle quota one full rolling window is worth, as measured so far */
+  pctPerWindow?: number;
   /** Minimum time between two usage probes during the wave */
   probeIntervalMs?: number;
   /** Returns a reason when the wave must end because the user paused or disarmed the project */
@@ -178,6 +181,25 @@ export function createWaveGuards(options: WaveGuardOptions): WaveGuards {
       });
       if (activity.active) {
         return { allowed: false, outcome: "YIELDED_TO_USER", reason: `YIELDED_TO_USER: ${activity.reason}` };
+      }
+      // Not a rate limit: the window goes on, and so may wet as soon as the shared hours are over
+      const limit = sharedLimitAt(now, schedule.work_hours, schedule.timezone, hoursUntilReset);
+      if (limit !== null && (live.subUsedPct === null || live.subUsedPct >= limit)) {
+        const used = live.subUsedPct === null ? "unknown" : `${live.subUsedPct.toFixed(1)}%`;
+        return {
+          allowed: false,
+          outcome: "YIELDED_TO_USER",
+          reason: `YIELDED_TO_USER: Shared hours: rolling window at ${used}, from ${limit}% on it is left to you`
+        };
+      }
+      const cycleLimit =
+        limit !== null && options.pctPerWindow ? sharedCycleLimit(schedule.target_weekly_burn_pct, limit, options.pctPerWindow) : null;
+      if (cycleLimit !== null && live.primaryUsedPct !== null && live.primaryUsedPct >= cycleLimit) {
+        return {
+          allowed: false,
+          outcome: "YIELDED_TO_USER",
+          reason: `YIELDED_TO_USER: Shared hours: cycle quota at ${live.primaryUsedPct.toFixed(1)}%, from ${cycleLimit.toFixed(1)}% on it is left to you`
+        };
       }
     }
 

@@ -74,8 +74,47 @@ function rangePieces(range: string): Array<[number, number]> {
   return pieces;
 }
 
+/** The shared ranges of one day of the week (0 = Sunday). */
+function sharedRangesForDay(hours: WorkHours, dayOfWeek: number): string[] {
+  if (!hours.shared) return [];
+  return dayOfWeek === 0 || dayOfWeek === 6 ? hours.shared.weekend : hours.shared.weekdays;
+}
+
+/** The same hours without the shared ones: what is left when there is no rolling window to share. */
+export function withoutShared(hours: WorkHours): WorkHours {
+  return { ...hours, shared: undefined };
+}
+
 /** Whether wet may work at this moment. `hoursUntilExpiry`: time left before the quota resets. */
 export function isWorkTime(at: Date, hours: WorkHours, timezone = "local", hoursUntilExpiry?: number | null): boolean {
+  return isOwnTime(at, hours, timezone, hoursUntilExpiry) || isWithin(at, (day) => sharedRangesForDay(hours, day), timezone);
+}
+
+/**
+ * How full the rolling window may get at this moment (percent) before wet leaves the rest of it to
+ * the user, or null outside the shared hours.
+ */
+export function sharedLimitAt(at: Date, hours: WorkHours, timezone = "local", hoursUntilExpiry?: number | null): number | null {
+  if (!hours.shared || isOwnTime(at, hours, timezone, hoursUntilExpiry)) return null;
+  return isWithin(at, (day) => sharedRangesForDay(hours, day), timezone) ? hours.shared.window_pct : null;
+}
+
+/**
+ * How much of the cycle quota (percent) wet may have used before it stops in the shared hours: the
+ * user's part of the window is worth nothing when the quota of the whole cycle is spent.
+ */
+export function sharedCycleLimit(targetPct: number, windowPct: number, pctPerWindow: number): number {
+  return targetPct - pctPerWindow * (1 - windowPct / 100);
+}
+
+function isWithin(at: Date, rangesOf: (dayOfWeek: number) => string[], timezone: string): boolean {
+  const parts = getZonedDateParts(at, timezone);
+  const minute = parts.hour * 60 + parts.minute;
+  return rangesOf(parts.dayOfWeek).some((range) => rangePieces(range).some(([start, end]) => minute >= start && minute < end));
+}
+
+/** The hours in which wet may fill the whole window. */
+function isOwnTime(at: Date, hours: WorkHours, timezone: string, hoursUntilExpiry?: number | null): boolean {
   if (
     hours.anytime_before_reset_hours > 0 &&
     hoursUntilExpiry !== null &&
@@ -84,11 +123,7 @@ export function isWorkTime(at: Date, hours: WorkHours, timezone = "local", hours
   ) {
     return true;
   }
-  const parts = getZonedDateParts(at, timezone);
-  const minute = parts.hour * 60 + parts.minute;
-  return rangesForDay(hours, parts.dayOfWeek).some((range) =>
-    rangePieces(range).some(([start, end]) => minute >= start && minute < end)
-  );
+  return isWithin(at, (day) => rangesForDay(hours, day), timezone);
 }
 
 function mergeIntervals(intervals: Interval[]): Interval[] {
@@ -104,7 +139,8 @@ function mergeIntervals(intervals: Interval[]): Interval[] {
 
 /**
  * The working time between `from` and `to`, as sorted, non-overlapping intervals. With `expiryAt`
- * the last `anytime_before_reset_hours` before it are working time as well.
+ * the last `anytime_before_reset_hours` before it are working time as well. The shared hours are
+ * included (see withoutShared).
  */
 export function workIntervals(from: Date, to: Date, hours: WorkHours, timezone = "local", expiryAt?: Date | null): Interval[] {
   const lo = from.getTime();
@@ -118,7 +154,7 @@ export function workIntervals(from: Date, to: Date, hours: WorkHours, timezone =
     const noon = getZonedDateParts(zonedWallTimeToUtc(first.year, first.month, first.day + k, 12, 0, timezone), timezone);
     const dayStart = zonedWallTimeToUtc(noon.year, noon.month, noon.day, 0, 0, timezone).getTime();
     if (dayStart >= hi) break;
-    for (const range of rangesForDay(hours, noon.dayOfWeek)) {
+    for (const range of [...rangesForDay(hours, noon.dayOfWeek), ...sharedRangesForDay(hours, noon.dayOfWeek)]) {
       for (const [startMin, endMin] of rangePieces(range)) {
         const at = (min: number) =>
           zonedWallTimeToUtc(noon.year, noon.month, noon.day, Math.floor(min / 60), min % 60, timezone).getTime();
@@ -213,12 +249,16 @@ export function describeWorkHours(hours: WorkHours): string {
       ? `any time in the last ${hours.anytime_before_reset_hours}h before the reset`
       : "never outside these hours"
   );
+  if (hours.shared && hours.shared.weekdays.length + hours.shared.weekend.length > 0) {
+    const { weekdays, weekend, window_pct } = hours.shared;
+    parts.push(`shared, up to ${window_pct}% of a window: weekdays ${describeRanges(weekdays)}, weekend ${describeRanges(weekend)}`);
+  }
   return parts.join(" · ");
 }
 
 /**
- * A week at a glance, Monday first: one character per half hour, `█` when wet may work and `·`
- * when the time is left to the user.
+ * A week at a glance, Monday first: one character per half hour, `█` when wet may work, `▒` when it
+ * shares the window with the user and `·` when the time is left to the user.
  */
 export function renderWorkWeek(hours: WorkHours): string[] {
   let axis = "";
@@ -226,10 +266,12 @@ export function renderWorkWeek(hours: WorkHours): string[] {
   const lines = [`     ${axis.trimEnd()}`];
   for (const day of [1, 2, 3, 4, 5, 6, 0]) {
     const pieces = rangesForDay(hours, day).flatMap(rangePieces);
+    const shared = sharedRangesForDay(hours, day).flatMap(rangePieces);
+    const covers = (list: Array<[number, number]>, minute: number) => list.some(([start, end]) => minute >= start && minute < end);
     let row = "";
     for (let slot = 0; slot < 48; slot++) {
       const minute = slot * 30;
-      row += pieces.some(([start, end]) => minute >= start && minute < end) ? "█" : "·";
+      row += covers(pieces, minute) ? "█" : covers(shared, minute) ? "▒" : "·";
     }
     lines.push(`${DAY_LABELS[day]}  ${row}`);
   }

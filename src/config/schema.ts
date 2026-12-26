@@ -73,6 +73,17 @@ export const TimeRangeSchema = z
 const DayRangesSchema = z.array(TimeRangeSchema);
 
 /**
+ * Hours shared with the user: wet works in them too, but starts nothing new once the rolling window
+ * is used (by anyone) up to `window_pct`, so that the rest of it stays free. Where they overlap the
+ * working hours, the working hours win.
+ */
+const SharedHoursSchema = z.object({
+  weekdays: DayRangesSchema.default([]),
+  weekend: DayRangesSchema.default([]),
+  window_pct: z.number().min(5).max(95).default(50)
+});
+
+/**
  * When wet may work. Every other hour is left to the user. A range that wraps past midnight
  * ("22:00-08:00") means the evening and the early morning of that same day; an empty list means no
  * work on that day. `mon` ... `sun` override `weekdays` / `weekend` for a single day.
@@ -89,7 +100,8 @@ export const WorkHoursSchema = z.object({
   sun: DayRangesSchema.optional(),
   // In the last hours before the quota resets wet may also work outside these ranges, so that the
   // quota is not lost (0 = never)
-  anytime_before_reset_hours: z.number().min(0).max(48).default(6)
+  anytime_before_reset_hours: z.number().min(0).max(48).default(6),
+  shared: SharedHoursSchema.optional()
 });
 export type WorkHours = z.infer<typeof WorkHoursSchema>;
 

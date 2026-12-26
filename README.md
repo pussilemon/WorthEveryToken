@@ -275,6 +275,9 @@ schedule:
     weekend: ["00:00-24:00"]
     # mon: ["20:00-24:00"]               # a day of its own overrides weekdays/weekend
     anytime_before_reset_hours: 6        # in the last hours before the reset any hour will do, 0 for never
+    # shared:                            # hours in which wet works too, but leaves you a part of each window
+    #   weekend: ["06:00-15:00"]         # weekdays / weekend, none by default
+    #   window_pct: 50                   # nothing new is started once the rolling window is this full
   # For providers that do not report their quota: your reset, confirmed by you
   fallback_schedule_confirmed: false
   fallback_weekly_reset_day: mon
