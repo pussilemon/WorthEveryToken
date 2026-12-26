@@ -82,6 +82,28 @@ function serviceEnvironment(): Array<[string, string]> {
   return entries;
 }
 
+/**
+ * Name of the systemd units and tag of the crontab entry. Every machine-wide directory has a watcher
+ * of its own: with one name for all, arming a repository under a second `WET_HOME` (another provider
+ * or account) would silently replace the watcher of the first.
+ */
+export function getWatcherName(): string {
+  const home = os.homedir();
+  const dir = getGlobalWetDir();
+  if (dir === path.join(home, ".wet")) return "wet-watch";
+  const relative = path.relative(home, dir);
+  const readable = (relative.startsWith("..") ? dir : relative)
+    .replace(/^\.wet-/, "")
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `wet-watch-${readable || "home"}`;
+}
+
+/** True for the crontab line of this watcher (and not of another one whose name starts the same). */
+function isOwnCronLine(line: string): boolean {
+  return line.trimEnd().endsWith(`# ${getWatcherName()}`);
+}
+
 export async function isSystemdUserAvailable(): Promise<boolean> {
   try {
     await execa("systemctl", ["--user", "show-environment"], { timeout: 3000 });
@@ -117,8 +139,8 @@ export async function installBackgroundWatcher(intervalMinutes?: number): Promis
     const userSystemdDir = path.join(os.homedir(), ".config/systemd/user");
     fs.mkdirSync(userSystemdDir, { recursive: true });
 
-    const servicePath = path.join(userSystemdDir, "wet-watch.service");
-    const timerPath = path.join(userSystemdDir, "wet-watch.timer");
+    const servicePath = path.join(userSystemdDir, `${getWatcherName()}.service`);
+    const timerPath = path.join(userSystemdDir, `${getWatcherName()}.timer`);
 
     const scheduleRule = interval < 60 && 60 % interval === 0
       ? `OnCalendar=*:0/${interval}`
@@ -158,7 +180,7 @@ WantedBy=timers.target
     fs.writeFileSync(timerPath, timerContent, "utf-8");
 
     await execa("systemctl", ["--user", "daemon-reload"]);
-    await execa("systemctl", ["--user", "enable", "--now", "wet-watch.timer"]);
+    await execa("systemctl", ["--user", "enable", "--now", `${getWatcherName()}.timer`]);
 
     const linger = await isLingerEnabled(username);
     let lingerWarning: string | undefined;
@@ -166,7 +188,7 @@ WantedBy=timers.target
       lingerWarning = `To keep the timer active after closing your SSH session, run:\n  loginctl enable-linger ${username}`;
     }
 
-    logger.info({ interval }, "Successfully installed wet-watch systemd --user timer");
+    logger.info({ interval }, `Successfully installed ${getWatcherName()} systemd --user timer`);
     return {
       method: "systemd",
       message: `systemd --user timer installed and enabled (runs every ${describeInterval(interval)}).`,
@@ -180,7 +202,7 @@ WantedBy=timers.target
   const cronEnv = serviceEnvironment()
     .map(([key, value]) => `${key}='${value.replace(/'/g, "'\\''").replace(/%/g, "\\%")}'`)
     .join(" ");
-  const cronLine = `${cronExpr} ${cronEnv} "${nodePath}" "${cliPath}" watch >> "${logPath}" 2>&1 # wet-watch`;
+  const cronLine = `${cronExpr} ${cronEnv} "${nodePath}" "${cliPath}" watch >> "${logPath}" 2>&1 # ${getWatcherName()}`;
 
   let currentCrontab = "";
   try {
@@ -190,7 +212,7 @@ WantedBy=timers.target
     // No crontab for user yet
   }
 
-  const lines = currentCrontab.split("\n").filter((l) => !l.includes("# wet-watch") && l.trim().length > 0);
+  const lines = currentCrontab.split("\n").filter((l) => !isOwnCronLine(l) && l.trim().length > 0);
   lines.push(cronLine);
 
   const newCrontab = lines.join("\n") + "\n";
@@ -199,7 +221,7 @@ WantedBy=timers.target
   proc.stdin?.end();
   await proc;
 
-  logger.info("Successfully installed wet-watch in crontab");
+  logger.info(`Successfully installed ${getWatcherName()} in crontab`);
   return {
     method: "cron",
     message: `Watch job installed in crontab (runs every ${describeInterval(interval)}).`
@@ -211,12 +233,12 @@ export async function uninstallBackgroundWatcher(): Promise<{ success: boolean; 
 
   // Try systemd
   const userSystemdDir = path.join(os.homedir(), ".config/systemd/user");
-  const timerPath = path.join(userSystemdDir, "wet-watch.timer");
-  const servicePath = path.join(userSystemdDir, "wet-watch.service");
+  const timerPath = path.join(userSystemdDir, `${getWatcherName()}.timer`);
+  const servicePath = path.join(userSystemdDir, `${getWatcherName()}.service`);
 
   if (fs.existsSync(timerPath) || fs.existsSync(servicePath)) {
     try {
-      await execa("systemctl", ["--user", "disable", "--now", "wet-watch.timer"]);
+      await execa("systemctl", ["--user", "disable", "--now", `${getWatcherName()}.timer`]);
     } catch {
       // Ignore
     }
@@ -233,10 +255,10 @@ export async function uninstallBackgroundWatcher(): Promise<{ success: boolean; 
   // Try crontab
   try {
     const { stdout } = await execa("crontab", ["-l"]);
-    if (stdout.includes("# wet-watch")) {
+    if (stdout.split("\n").some(isOwnCronLine)) {
       const filtered = stdout
         .split("\n")
-        .filter((l) => !l.includes("# wet-watch"))
+        .filter((l) => !isOwnCronLine(l))
         .join("\n")
         .trim();
       const proc = execa("crontab", ["-"]);
@@ -258,7 +280,7 @@ export async function uninstallBackgroundWatcher(): Promise<{ success: boolean; 
 export async function getWatcherStatus(): Promise<WatcherServiceStatus> {
   // Check systemd timer
   try {
-    const { stdout } = await execa("systemctl", ["--user", "is-active", "wet-watch.timer"]);
+    const { stdout } = await execa("systemctl", ["--user", "is-active", `${getWatcherName()}.timer`]);
     if (stdout.trim() === "active") {
       return {
         installed: true,
@@ -274,7 +296,7 @@ export async function getWatcherStatus(): Promise<WatcherServiceStatus> {
   // Check crontab
   try {
     const { stdout } = await execa("crontab", ["-l"]);
-    if (stdout.includes("# wet-watch")) {
+    if (stdout.split("\n").some(isOwnCronLine)) {
       return {
         installed: true,
         method: "cron",

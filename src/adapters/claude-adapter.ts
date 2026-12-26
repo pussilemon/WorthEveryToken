@@ -40,7 +40,7 @@ export const CLAUDE_EXEC_TOOLS = [
   "Read", "Edit", "Write", "Glob", "Grep",
   "Bash(npm *)", "Bash(pnpm *)", "Bash(yarn *)", "Bash(npx *)", "Bash(node *)", "Bash(bun *)", "Bash(deno *)",
   "Bash(pytest *)", "Bash(python *)", "Bash(python3 *)", "Bash(ruff *)", "Bash(mypy *)", "Bash(uv *)",
-  "Bash(cargo *)", "Bash(go *)", "Bash(make *)",
+  "Bash(cargo *)", "Bash(go *)", "Bash(make *)", "Bash(php *)", "Bash(composer *)",
   "Bash(ls *)", "Bash(cat *)", "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)"
 ].join(",");
 

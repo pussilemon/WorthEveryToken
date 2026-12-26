@@ -214,6 +214,8 @@ describe("ClaudeAdapter execution", () => {
       expect(CLAUDE_AUDIT_TOOLS).not.toContain(tool);
     }
     expect(CLAUDE_EXEC_TOOLS).toContain("Edit");
+    // A PHP project has to be able to check its own syntax and run its tests
+    expect(CLAUDE_EXEC_TOOLS).toContain("Bash(php *)");
     // The agent never commits, pushes or deletes on its own
     for (const forbidden of ["git commit", "git push", "git reset", "rm "]) {
       expect(CLAUDE_EXEC_TOOLS).not.toContain(forbidden);

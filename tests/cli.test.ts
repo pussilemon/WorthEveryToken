@@ -52,7 +52,7 @@ describe("wet command line", () => {
   beforeEach(async () => {
     sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wet-cli-")));
     home = path.join(sandbox, "home");
-    wetHome = path.join(sandbox, "wet-home");
+    wetHome = path.join(home, ".wet");
     fs.mkdirSync(home, { recursive: true });
     stateFile = path.join(sandbox, "fake-provider.json");
     tools = mockSystemTools(sandbox);

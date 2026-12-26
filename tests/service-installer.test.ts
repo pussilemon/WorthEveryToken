@@ -7,7 +7,8 @@ import {
   isSystemdUserAvailable,
   installBackgroundWatcher,
   uninstallBackgroundWatcher,
-  getWatcherStatus
+  getWatcherStatus,
+  getWatcherName
 } from "../src/scheduler/service-installer.js";
 
 describe("ServiceInstaller (systemd --user, cron fallback, symlink CLI resolution)", () => {
@@ -97,7 +98,7 @@ describe("ServiceInstaller (systemd --user, cron fallback, symlink CLI resolutio
       expect(result.lingerWarning).toBeUndefined();
 
       const unitDir = path.join(tmpHome, ".config", "systemd", "user");
-      const service = fs.readFileSync(path.join(unitDir, "wet-watch.service"), "utf-8");
+      const service = fs.readFileSync(path.join(unitDir, "wet-watch-my-wet-home.service"), "utf-8");
       expect(service).toContain(`ExecStart=${process.execPath} ${cli} watch`);
       expect(service).toContain("Type=oneshot");
       expect(service).toContain(`Environment="PATH=${tmpBin}:`);
@@ -105,7 +106,7 @@ describe("ServiceInstaller (systemd --user, cron fallback, symlink CLI resolutio
       // Percent signs are specifiers in unit files and must be doubled
       expect(service).toContain(`Environment="CODEX_HOME=${path.join(tmpHome, "codex 100%%")}"`);
       expect(service).not.toContain("CLAUDE_CONFIG_DIR");
-      const timer = fs.readFileSync(path.join(unitDir, "wet-watch.timer"), "utf-8");
+      const timer = fs.readFileSync(path.join(unitDir, "wet-watch-my-wet-home.timer"), "utf-8");
       expect(timer).toContain("OnUnitActiveSec=25m");
       expect(timer).not.toContain("OnCalendar");
       expect(timer).toContain("Persistent=true");
@@ -113,7 +114,7 @@ describe("ServiceInstaller (systemd --user, cron fallback, symlink CLI resolutio
 
       // Without an explicit interval the configured one is used
       await installBackgroundWatcher();
-      expect(fs.readFileSync(path.join(unitDir, "wet-watch.timer"), "utf-8")).toContain("OnCalendar=*:0/15");
+      expect(fs.readFileSync(path.join(unitDir, "wet-watch-my-wet-home.timer"), "utf-8")).toContain("OnCalendar=*:0/15");
     } finally {
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value === undefined) delete process.env[key];
@@ -180,6 +181,82 @@ exit 0
     expect(uninstallRes.success).toBe(true);
     expect(fs.existsSync(timerPath)).toBe(false);
     expect(fs.existsSync(servicePath)).toBe(false);
+  });
+
+  describe("with a second machine-wide directory", () => {
+    const savedWetHome = process.env.WET_HOME;
+    const useHome = (dir: string | null) => {
+      if (dir === null) delete process.env.WET_HOME;
+      else process.env.WET_HOME = dir;
+    };
+    afterEach(() => useHome(savedWetHome ?? null));
+
+    it("names each watcher after its directory", () => {
+      useHome(null);
+      expect(getWatcherName()).toBe("wet-watch");
+      useHome(path.join(tmpHome, ".wet"));
+      expect(getWatcherName()).toBe("wet-watch");
+      useHome(path.join(tmpHome, ".wet-claude"));
+      expect(getWatcherName()).toBe("wet-watch-claude");
+      useHome(path.join(tmpHome, "work", "wet 2%"));
+      expect(getWatcherName()).toBe("wet-watch-work-wet-2");
+    });
+
+    it("never replaces, reports or removes the systemd timer of the other one", async () => {
+      pretendBuiltCli();
+      const unitDir = path.join(tmpHome, ".config", "systemd", "user");
+      // is-active answers for the very unit it is asked about
+      fs.writeFileSync(
+        path.join(tmpBin, "systemctl"),
+        `#!/bin/bash\nif [[ "$2" == "is-active" ]]; then [ -f "${unitDir}/$3" ] && echo active && exit 0; exit 3; fi\nexit 0\n`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(path.join(tmpBin, "loginctl"), '#!/bin/bash\necho "Linger=yes"\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(tmpBin, "crontab"), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+      process.env.PATH = `${tmpBin}:${origPath ?? ""}`;
+
+      useHome(null);
+      await installBackgroundWatcher(15);
+      const first = fs.readFileSync(path.join(unitDir, "wet-watch.service"), "utf-8");
+      expect(first).not.toContain("WET_HOME");
+
+      const second = path.join(tmpHome, ".wet-claude");
+      useHome(second);
+      expect((await getWatcherStatus()).installed).toBe(false);
+      await installBackgroundWatcher(15);
+      expect((await getWatcherStatus()).active).toBe(true);
+      expect(fs.readFileSync(path.join(unitDir, "wet-watch-claude.service"), "utf-8")).toContain(`Environment="WET_HOME=${second}"`);
+      expect(fs.readFileSync(path.join(unitDir, "wet-watch.service"), "utf-8")).toBe(first);
+
+      await uninstallBackgroundWatcher();
+      expect(fs.readdirSync(unitDir).sort()).toEqual(["wet-watch.service", "wet-watch.timer"]);
+      useHome(null);
+      expect((await getWatcherStatus()).active).toBe(true);
+    });
+
+    it("keeps one crontab entry for each", async () => {
+      pretendBuiltCli();
+      const store = path.join(tmpHome, "crontab.txt");
+      fs.writeFileSync(store, "", "utf-8");
+      fs.writeFileSync(path.join(tmpBin, "systemctl"), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(tmpBin, "crontab"),
+        `#!/bin/bash\nif [ "$1" = "-l" ]; then cat "${store}"; else cat > "${store}"; fi\n`,
+        { mode: 0o755 }
+      );
+      process.env.PATH = `${tmpBin}:${origPath ?? ""}`;
+      const tags = () => fs.readFileSync(store, "utf-8").trim().split("\n").map((line) => line.replace(/^.*# /, ""));
+
+      useHome(path.join(tmpHome, ".wet-claude"));
+      await installBackgroundWatcher(15);
+      useHome(null);
+      expect((await getWatcherStatus()).installed).toBe(false);
+      await installBackgroundWatcher(15);
+      await installBackgroundWatcher(30);
+      expect(tags()).toEqual(["wet-watch-claude", "wet-watch"]);
+      await uninstallBackgroundWatcher();
+      expect(tags()).toEqual(["wet-watch-claude"]);
+    });
   });
 
   it("falls back to crontab cleanly while preserving existing cron entries", async () => {

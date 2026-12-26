@@ -241,6 +241,11 @@ wet service uninstall
 journalctl --user -u wet-watch.service -n 50    # what the last ticks did
 ```
 
+One `~/.wet` keeps one repository armed with one provider. To have a second one at the same time (say
+one repository on `agy` and another on `claude`), give it a directory of its own: every command run
+with `WET_HOME=~/.wet-claude` uses that configuration, that armed repository and a separate watcher
+(`wet-watch-claude`), and leaves the first one alone.
+
 The watcher runs the compiled program, so build first (`pnpm run build`). On a machine you only
 reach through SSH, let the timer run while you are logged out: `loginctl enable-linger $USER`.
 
