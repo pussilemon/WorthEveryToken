@@ -30,6 +30,7 @@ import {
   highestItemNumber,
   parseAuditOutput
 } from "./audit.js";
+import { BaseFollower, describeChangesSince } from "./base-follower.js";
 import { auditsRanDry } from "./cycle.js";
 import { KnownFindings, loadMemory, noteRepeated, setSuggestionStatus, tasksLeftBehind, updateMemory } from "./memory.js";
 import { logger } from "../utils/logger.js";
@@ -37,6 +38,7 @@ import { loadGlobalConfig } from "../config/global-store.js";
 import { ensureWetIgnored } from "../utils/git-root.js";
 import { describeProtectedPaths } from "./protected-paths.js";
 import {
+  awayFrom,
   countPasses,
   depthNote,
   describeWorkForAudit,
@@ -103,6 +105,9 @@ type AuditPassResult =
 
 /** A quota bucket is considered exhausted from this usage on (the provider refuses new work). */
 const EXHAUSTED_PCT = 99.5;
+
+/** A file somebody committed to in the last hours is probably still being worked on: its tasks come last. */
+const RECENT_WORK_HOURS = 3;
 
 export class Orchestrator {
   private readonly config: WetConfig;
@@ -216,6 +221,8 @@ export class Orchestrator {
       empty_audit_streak: 0,
       gates_baseline: [],
       audit_cost_usd: 0,
+      base_syncs: [],
+      base_conflict: null,
       last_wave: null
     };
   }
@@ -461,6 +468,35 @@ export class Orchestrator {
       }
     }
 
+    const profile = this.adapter.getTopModelProfile(this.globalConfig);
+    const follower = new BaseFollower(this.config, this.gitManager, this.qualityGatesRunner, this.adapter, this.logsDir);
+    /** Takes in what other people committed to the base branch. Conflicts need an agent, hence the wave's guards. */
+    const followBase = async (current: Backlog, how: { verify: boolean; mayUseAgent?: () => Promise<boolean> }): Promise<void> => {
+      const model = options.selectedModel ?? profile.model;
+      this.modelInUse = model;
+      const { rateLimited } = await follower.follow(current, {
+        ...how,
+        run: {
+          model,
+          extraFlags: profile.extraFlags,
+          deadlineAt: options.hardStopAt,
+          timeoutSec: this.taskTimeoutSec,
+          maxTurns: this.config.limits.claude_max_turns_per_task,
+          maxBudgetUsd: this.config.limits.claude_max_budget_usd_per_task
+        },
+        maxRepairs: this.config.limits.max_retries_per_task ?? this.globalConfig.execution.max_retries_per_task,
+        onUsageObserved: options.onUsageObserved,
+        onCost: (usd) => {
+          this.waveCostUsd += usd;
+        }
+      });
+      if (rateLimited) this.requestRateLimitStop(rateLimited.type, rateLimited.reset);
+      saveBacklog(this.tasksPath, current);
+    };
+    if (!this.config.project.follow_base || !(await this.gitManager.hasBaseBranch())) await this.gitManager.catchUpWithBase();
+    // The checks are first tried on the newest code there is
+    if (backlog.gates_baseline.length === 0) await followBase(backlog, { verify: false });
+
     // Baseline: learn which quality gates are meaningful on the untouched code (when any code will change)
     const changesCode = this.config.work.autonomy !== "report";
     if (changesCode && backlog.gates_baseline.length === 0 && this.qualityGatesRunner.getActiveGates().length > 0) {
@@ -561,6 +597,9 @@ export class Orchestrator {
         return "aborted";
       }
 
+      // Somebody committed meanwhile: let the running tasks finish, merge, then go on from there
+      if ((await follower.news(activeBacklog)).length > 0) return "deferred";
+
       const modelProfile = this.adapter.getTopModelProfile(this.globalConfig);
       const effectiveModel = options.selectedModel ?? modelProfile.model;
       this.modelInUse = effectiveModel;
@@ -608,6 +647,7 @@ export class Orchestrator {
           TARGET_FILES: task.target_files.join(", "),
           TASK_DESCRIPTION: task.description,
           ACCEPTANCE_CRITERIA: task.acceptance_criteria.map((c) => `- ${c}`).join("\n"),
+          CHANGED_SINCE: describeChangesSince(task, activeBacklog),
           QUALITY_GATES: this.qualityGatesRunner.describeGates(),
           PROTECTED_PATHS: describeProtectedPaths(this.config.project.protected_paths),
           WORK_SCOPE: describeWorkForChanges(this.config)
@@ -750,12 +790,19 @@ export class Orchestrator {
       // Alternate between executing the queue and auditing again through the next lens, until
       // the quota window, the clock, a guard or the lack of findings ends the wave.
       for (;;) {
+        await followBase(backlog, { verify: changesCode, mayUseAgent: safeToContinue });
+        if (this.stopRequested) break;
+
         // A hand-edited backlog may contain a dependency loop: never let it crash the wave
         for (const dropped of breakDependencyCycles(backlog.tasks)) {
           logger.warn({ dropped }, "Removed a circular dependency from the backlog");
         }
         // Tasks found before the developer chose something else stay in the queue
-        const runnable = runnableTasks(backlog.tasks, this.config);
+        const wanted = runnableTasks(backlog.tasks, this.config);
+        // Where the work of others could not be merged, more changes would only add conflicts
+        const mergeable = awayFrom(wanted, backlog.base_conflict?.files ?? []);
+        const quiet = mergeable.length > 0 && this.config.project.follow_base ? awayFrom(mergeable, await this.gitManager.recentlyChangedFiles(RECENT_WORK_HOURS)) : [];
+        const runnable = quiet.length > 0 ? quiet : mergeable;
 
         if (runnable.length > 0) {
           const scheduler = new DagScheduler({ maxParallelWorkers: workers });

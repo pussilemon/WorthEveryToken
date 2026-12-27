@@ -48,6 +48,7 @@ import {
   formatBucketLine,
   formatTable,
   formatWhen,
+  formatBaseState,
   formatYieldWarning
 } from "./ui/formatters.js";
 
@@ -571,6 +572,7 @@ if (process.argv.length <= 2) {
       );
       console.log(`Suggestions for your review: ${openSuggestions}${openSuggestions > 0 ? " ('wet suggestions')" : ""}`);
       console.log(`Audit branch: ${backlog.audit_branch} · audit passes: ${backlog.audit_passes}`);
+      for (const line of formatBaseState(backlog)) console.log(line);
       const report = Reporter.findLatestReport(getWetDir(root));
       if (report) console.log(`Latest report: ${report}`);
     });

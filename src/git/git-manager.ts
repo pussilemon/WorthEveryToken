@@ -25,6 +25,33 @@ const DEPENDENCY_SEARCH_DEPTH = 3;
 const UNATTENDED_GIT_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
 const UNATTENDED_GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_MERGE_AUTOEDIT: "no" };
 
+/** How long a fetch may take, and how long to wait before the next one (longer after a failure: offline, no credentials) */
+const FETCH_TIMEOUT_MS = 40_000;
+const FETCH_INTERVAL_MS = 60_000;
+const FETCH_RETRY_MS = 10 * 60_000;
+/** The worktree (and its temporary branch) where the work of others is merged before the audit branch moves */
+const BASE_MERGE_ID = "base-merge";
+
+/** Commits of the base branch that the audit branch does not have yet. */
+export interface BaseNews {
+  /** The branch they are on: the base itself, or its upstream when somebody pushed there */
+  ref: string;
+  sha: string;
+  commits: number;
+  authors: string[];
+  subjects: string[];
+  /** Files they change, repo-relative */
+  files: string[];
+}
+
+export interface BaseMerge {
+  worktree: string;
+  /** Files Git could not merge by itself */
+  conflicts: string[];
+  /** The tree Git produced alone, to tell what an agent changed afterwards */
+  automaticTree: string | null;
+}
+
 /** The audit branch is checked out by the user, so wet must not move it under their feet. */
 export class AuditBranchBusyError extends Error {
   constructor(
@@ -49,6 +76,7 @@ export class GitManager {
   /** The commit each task worktree started from */
   private readonly startCommits = new Map<string, string>();
   private identityArgs: string[] | null = null;
+  private nextFetchMs = 0;
 
   constructor(options: GitManagerOptions = {}) {
     this.repoRoot = path.resolve(options.repoRoot ?? ".");
@@ -61,11 +89,12 @@ export class GitManager {
     this.auditWorktreePath = path.resolve(this.repoRoot, ".wet/audit-worktree");
   }
 
-  private async execGit(args: string[], cwd = this.repoRoot): Promise<{ stdout: string; stderr: string }> {
+  private async execGit(args: string[], cwd = this.repoRoot, timeout?: number): Promise<{ stdout: string; stderr: string }> {
     return execa("git", [...UNATTENDED_GIT_CONFIG, ...(this.identityArgs ?? []), ...args], {
       cwd,
       env: { ...process.env, ...UNATTENDED_GIT_ENV },
-      stdin: "ignore"
+      stdin: "ignore",
+      ...(timeout ? { timeout } : {})
     });
   }
 
@@ -158,9 +187,9 @@ export class GitManager {
   }
 
   /**
-   * Newest earlier audit branch whose work was never merged and that already contains the current
-   * base: a new cycle can continue from it instead of rediscovering and redoing the same fixes.
-   * A branch that fell behind the base is left alone (its code is stale) and the audit starts fresh.
+   * Newest earlier audit branch whose work was never merged: a new cycle can continue from it instead
+   * of rediscovering and redoing the same fixes. It must contain the current base, or at least merge
+   * with it without conflicts; otherwise it is left alone (its code is stale) and the audit starts fresh.
    */
   public async findStackableAuditBranch(): Promise<string | null> {
     try {
@@ -176,10 +205,11 @@ export class GitManager {
         try {
           const { stdout: ahead } = await this.execGit(["rev-list", "--count", `${base}..${branch}`]);
           if (parseInt(ahead.trim(), 10) === 0) continue;
-          await this.execGit(["merge-base", "--is-ancestor", base, branch]);
+          // Also succeeds, without merging anything, when the branch already contains the base
+          await this.execGit(["merge-tree", "--write-tree", "--name-only", branch, base]);
           return branch;
         } catch {
-          // Diverged from the base or unreadable: not a candidate
+          // In conflict with the base or unreadable: not a candidate
         }
       }
     } catch {
@@ -280,8 +310,6 @@ export class GitManager {
       await this.execGit(["branch", this.auditBranch, baseRef]);
     } else if (!resume) {
       logger.info({ branch: this.auditBranch }, "Audit branch already exists. Using existing branch.");
-    } else {
-      await this.catchUpWithBase();
     }
 
     // Zero-Touch Git: Maintain dedicated hidden worktree .wet/audit-head attached to auditBranch
@@ -317,21 +345,235 @@ export class GitManager {
   }
 
   /**
-   * When the user has merged the audit branch in the middle of a cycle and gone on working, the next
-   * wave must build on their code. Everything on the audit branch is in the base by then, so moving it
-   * forward loses nothing; a branch with work of its own is left where it is.
+   * The least wet does when it does not follow the base branch: once the user has merged the audit
+   * branch and gone on working, the next wave builds on their code. Everything on the audit branch is
+   * in the base by then, so moving it forward loses nothing; one with work of its own stays where it is.
    */
-  private async catchUpWithBase(): Promise<void> {
+  public async catchUpWithBase(): Promise<void> {
     const base = await this.resolveBaseRef();
-    try {
-      const { stdout: behind } = await this.execGit(["rev-list", "--count", `${this.auditBranch}..${base}`]);
-      if (parseInt(behind.trim(), 10) === 0) return;
-      await this.execGit(["merge-base", "--is-ancestor", this.auditBranch, base]);
-      const { stdout: sha } = await this.execGit(["rev-parse", `${base}^{commit}`]);
-      await this.execGit(["update-ref", `refs/heads/${this.auditBranch}`, sha.trim()]);
+    const { stdout: behind } = await this.execGit(["rev-list", "--count", `${this.auditBranch}..${base}`]);
+    if (parseInt(behind.trim(), 10) === 0 || !(await this.isAuditBranchIn(base))) return;
+    // As a commit: a base that is just "HEAD" means another one in the integration worktree
+    const { stdout: sha } = await this.execGit(["rev-parse", `${base}^{commit}`]);
+    if (await this.fastForwardTo(sha.trim())) {
       logger.info({ branch: this.auditBranch, base, commits: behind.trim() }, "The audit branch was merged: moved forward to the base branch");
+    }
+  }
+
+  /** Whether the base is a branch that can be followed, rather than whatever is checked out. */
+  public async hasBaseBranch(): Promise<boolean> {
+    return (await this.baseSources()).length > 0;
+  }
+
+  /**
+   * The refs that hold the newest code to build on, by full name: the base branch, then the remote
+   * branch it tracks, where the others push. A base that is just "whatever is checked out" is not
+   * followed: the user may be on any branch.
+   */
+  private async baseSources(): Promise<string[]> {
+    const base = await this.resolveBaseRef();
+    if (base === "HEAD") return [];
+    try {
+      const { stdout } = await this.execGit(["rev-parse", "--symbolic-full-name", base]);
+      const ref = stdout.trim();
+      if (!ref) return [];
+      if (!ref.startsWith("refs/heads/")) return [ref];
+      const { stdout: tracked } = await this.execGit(["for-each-ref", "--format=%(upstream)", ref]);
+      const upstream = tracked.trim();
+      return upstream.startsWith("refs/remotes/") && (await this.refExists(upstream)) ? [ref, upstream] : [ref];
     } catch {
-      // It has commits the base does not: it goes on from where it is
+      return [];
+    }
+  }
+
+  /**
+   * Downloads what others pushed to the base branch. Only remote-tracking refs change, as with any
+   * `git fetch`. Best effort: offline, or without credentials, the last known state is used.
+   */
+  public async fetchBase(): Promise<void> {
+    if (Date.now() < this.nextFetchMs) return;
+    this.nextFetchMs = Date.now() + FETCH_INTERVAL_MS;
+    const tracked = (await this.baseSources()).filter((ref) => ref.startsWith("refs/remotes/"));
+    if (tracked.length === 0) return;
+    try {
+      const { stdout } = await this.execGit(["remote"]);
+      const remotes = stdout.split("\n").map((r) => r.trim()).filter(Boolean);
+      for (const remote of remotes.filter((r) => tracked.some((ref) => ref.startsWith(`refs/remotes/${r}/`)))) {
+        // Nobody is there to type the passphrase of a key
+        const { stdout: ssh } = await this.execGit(["config", "--default", "", "core.sshCommand"]);
+        const quietSsh = ssh.trim() || process.env.GIT_SSH_COMMAND ? [] : ["-c", "core.sshCommand=ssh -o BatchMode=yes"];
+        await this.execGit([...quietSsh, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote], this.repoRoot, FETCH_TIMEOUT_MS);
+      }
+    } catch (err: any) {
+      this.nextFetchMs = Date.now() + FETCH_RETRY_MS;
+      logger.warn({ reason: err?.timedOut ? "timed out" : String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300) }, "Could not fetch the base branch: going on from the last known state");
+    }
+  }
+
+  /** What each source of the base branch has that the audit branch does not. Empty: it is up to date. */
+  public async baseNews(): Promise<BaseNews[]> {
+    const news: BaseNews[] = [];
+    for (const ref of await this.baseSources()) {
+      const { stdout: sha } = await this.execGit(["rev-parse", `${ref}^{commit}`]);
+      const { stdout: log } = await this.execGit(["log", "--format=%an%x09%p%x09%s", `${this.auditBranch}..${sha.trim()}`]);
+      const commits = log.split("\n").filter(Boolean).map((line) => line.split("\t"));
+      if (commits.length === 0 || news.some((n) => n.sha === sha.trim())) continue;
+      const { stdout: files } = await this.execGit(["diff", "--name-only", "-z", `${this.auditBranch}...${sha.trim()}`]).catch(() => ({ stdout: "" }));
+      news.push({
+        ref: ref.replace(/^refs\/(?:heads|remotes)\//, ""),
+        sha: sha.trim(),
+        commits: commits.length,
+        authors: [...new Set(commits.map(([author]) => author!))],
+        // A merge commit says nothing about what changed
+        subjects: commits.filter(([, parents]) => !parents!.includes(" ")).map(([, , ...subject]) => subject.join(" ")),
+        files: files.split("\0").filter(Boolean)
+      });
+    }
+    return news;
+  }
+
+  /** Files that people (not wet) changed on the base branch in the last hours: somebody may still be at work on them. */
+  public async recentlyChangedFiles(hours: number): Promise<string[]> {
+    const sources = await this.baseSources();
+    if (sources.length === 0) return [];
+    try {
+      const { stdout } = await this.execGit([
+        "log", `--since=${hours}.hours`, "--no-merges", "--invert-grep", "--grep=^audit(", "--name-only", "-z", "--format=", ...sources
+      ]);
+      return [...new Set(stdout.split("\0").map((f) => f.trim()).filter(Boolean))];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Moves the audit branch to a commit that contains it. False when it has commits that one does not. */
+  public async fastForwardTo(sha: string): Promise<boolean> {
+    const release = await this.acquireMutex();
+    try {
+      await this.execGit(["merge", "--ff-only", "--quiet", sha], this.auditHeadDir);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      release();
+    }
+  }
+
+  public async isAuditBranchIn(sha: string): Promise<boolean> {
+    try {
+      await this.execGit(["merge-base", "--is-ancestor", this.auditBranch, sha]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Merges a commit of the base branch in a worktree of its own: the audit branch does not move until
+   * the result has been verified. Conflicts are left in the files, with the common ancestor shown.
+   */
+  public async startBaseMerge(sha: string): Promise<BaseMerge> {
+    const worktree = await this.createWorktree(BASE_MERGE_ID);
+    // Same merge without a worktree: exit code 1 means conflicts, and the first line is the tree all the same
+    const automatic = await this.execGit(["merge-tree", "--write-tree", "--name-only", this.auditBranch, sha]).catch((err: any) => err);
+    const automaticTree = /^[0-9a-f]{40,64}$/m.exec(String(automatic?.stdout ?? "").split("\n")[0] ?? "")?.[0] ?? null;
+    try {
+      await this.execGit(["-c", "merge.conflictStyle=diff3", "merge", "--no-commit", "--no-ff", "--quiet", sha], worktree);
+      return { worktree, conflicts: [], automaticTree };
+    } catch (err: any) {
+      const { stdout } = await this.execGit(["diff", "--name-only", "--diff-filter=U", "-z"], worktree);
+      const conflicts = [...new Set(stdout.split("\0").filter(Boolean))];
+      // Stopped by something else (unrelated histories, a full disk...)
+      if (conflicts.length === 0) throw new Error(String(err?.stderr || err?.shortMessage || err).trim());
+      return { worktree, conflicts, automaticTree };
+    }
+  }
+
+  private async blobAt(commit: string, file: string): Promise<string | null> {
+    try {
+      const { stdout } = await this.execGit(["rev-parse", "--verify", "--quiet", `${commit}:${file}`]);
+      return stdout.trim();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Settles files with the version of the base branch, deletion included. */
+  public async takeFromBase(worktree: string, sha: string, files: string[]): Promise<void> {
+    for (const file of files) {
+      if (await this.blobAt(sha, file)) await this.execGit(["checkout", sha, "--", file], worktree);
+      else await this.execGit(["rm", "--force", "--quiet", "--ignore-unmatch", "--", file], worktree);
+    }
+  }
+
+  /** Files no one can merge line by line. */
+  public binaryFiles(worktree: string, files: string[]): string[] {
+    return files.filter((file) => {
+      try {
+        return fs.readFileSync(path.join(worktree, file)).subarray(0, 8000).includes(0);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /** Why the conflicts are not settled: markers left behind, or the work of the others thrown away. Null when they are. */
+  public async unsettledConflict(worktree: string, files: string[]): Promise<string | null> {
+    for (const file of files) {
+      const full = path.join(worktree, file);
+      const exists = fs.existsSync(full);
+      if (exists && /^(?:<{7}|\|{7}|>{7})(?: |$)/m.test(fs.readFileSync(full, "utf-8"))) return `${file} still contains conflict markers`;
+      const { stdout: now } = exists ? await this.execGit(["hash-object", `--path=${file}`, "--", full], worktree) : { stdout: "" };
+      if ((now.trim() || null) === (await this.blobAt(this.auditBranch, file))) return `${file} came out without the changes of the base branch`;
+    }
+    return null;
+  }
+
+  /** Commits on either side that touched these files, for the prompt: "abc1234 Author: subject". */
+  public async describeSides(sha: string, files: string[]): Promise<{ base: string[]; audit: string[] }> {
+    const log = async (range: string): Promise<string[]> => {
+      const { stdout } = await this.execGit(["log", "--no-merges", "-n", "30", "--format=%h %an: %s", range, "--", ...files]);
+      return stdout.split("\n").filter(Boolean);
+    };
+    return { base: await log(`${this.auditBranch}..${sha}`), audit: await log(`${sha}..${this.auditBranch}`) };
+  }
+
+  /** Everything in the merge worktree as a tree, whatever an agent did to its index or HEAD. */
+  public async writeMergeTree(worktree: string): Promise<string> {
+    await this.execGit(["add", "-A", "--", ".", ...this.excludePathspecs(worktree)], worktree);
+    const { stdout } = await this.execGit(["write-tree"], worktree);
+    return stdout.trim();
+  }
+
+  public async filesBetween(treeA: string, treeB: string): Promise<string[]> {
+    const { stdout } = await this.execGit(["diff", "--name-only", "--no-renames", "-z", treeA, treeB]);
+    return stdout.split("\0").filter(Boolean);
+  }
+
+  /** Commits the verified merge and moves the audit branch to it. */
+  public async finishBaseMerge(tree: string, sha: string, message: string): Promise<string> {
+    await this.ensureIdentity();
+    const { stdout } = await this.execGit(["commit-tree", tree, "-p", this.auditBranch, "-p", sha, "-m", message]);
+    const merged = stdout.trim();
+    if (!(await this.fastForwardTo(merged))) throw new Error("The audit branch moved while the base branch was being merged");
+    await this.removeWorktree(BASE_MERGE_ID);
+    return merged;
+  }
+
+  /** Forgets a merge that did not work out: the audit branch never moved. */
+  public async dropBaseMerge(): Promise<void> {
+    await this.removeWorktree(BASE_MERGE_ID);
+  }
+
+  /** The base branch alone, to tell whether a failing check is its own doing. */
+  public async withCheckoutOf<T>(sha: string, use: (worktree: string) => Promise<T>): Promise<T> {
+    const id = "base-check";
+    const worktree = await this.createWorktree(id);
+    try {
+      await this.execGit(["checkout", "--quiet", "--detach", sha], worktree);
+      return await use(worktree);
+    } finally {
+      await this.removeWorktree(id);
     }
   }
 

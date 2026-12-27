@@ -1,7 +1,7 @@
 import pc from "picocolors";
 import type { WavePlan } from "../scheduler/wave-planner.js";
 import type { UsageSnapshot } from "../adapters/agent-adapter.js";
-import type { ActiveProject, QuotaBucket, QuotaTopologyType, WorkHours } from "../config/schema.js";
+import type { ActiveProject, Backlog, QuotaBucket, QuotaTopologyType, WorkHours } from "../config/schema.js";
 import { describeWorkHours, renderWorkWeek } from "../scheduler/work-hours.js";
 import type { WatcherServiceStatus } from "../scheduler/service-installer.js";
 import { getVersion } from "../utils/version.js";
@@ -63,6 +63,22 @@ export function formatYieldWarning(project: Pick<ActiveProject, "yieldingSince" 
     `wet has stepped aside since ${formatWhen(new Date(project.yieldingSince))} (${Math.round(hours)}h): ${why}`,
     "If that session or terminal was left open by mistake, close it: until then wet does not work."
   ].join("\n");
+}
+
+/** How the audit branch stands with what other people commit to the base branch. */
+export function formatBaseState(backlog: Pick<Backlog, "base_syncs" | "base_conflict">): string[] {
+  const lines: string[] = [];
+  const last = backlog.base_syncs.at(-1);
+  if (last) {
+    const settled = last.resolved.length > 0 ? ` · conflicts settled in ${last.resolved.join(", ")}` : "";
+    lines.push(`Work of others: ${last.commits} commit(s) by ${last.authors.join(", ")} merged from ${last.ref} ${formatWhen(new Date(last.at))}${settled}`);
+  }
+  if (backlog.base_conflict) {
+    const { ref, commits, authors, reason, files } = backlog.base_conflict;
+    lines.push(`⚠ ${commits} new commit(s) by ${authors.join(", ")} on ${ref} are not merged: ${reason}`);
+    lines.push(`  wet goes on without them${files.length > 0 ? `, away from ${files.join(", ")}` : ""}. Merge the two branches yourself, or commit again to ${ref} to let it retry.`);
+  }
+  return lines;
 }
 
 export function formatHeaderBanner(options: {

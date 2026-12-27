@@ -8,6 +8,9 @@ project:
   # Branch the audit starts from. "auto" = the repository's default branch
   # (origin/HEAD, then main/master, then whatever is checked out).
   base_branch: "auto"
+  # Merge into the audit branch what other people commit to the base branch while wet works (it also
+  # fetches its remote). Conflicts are settled by the agent, people win; what fails the checks is left out.
+  follow_base: true
   # Work is committed to <prefix>-YYYYMMDD. Your own branches are never touched.
   audit_branch_prefix: "ai-weekend-audit"
   # Where the isolated task worktrees live (inside .wet/, which is kept out of `git status`).

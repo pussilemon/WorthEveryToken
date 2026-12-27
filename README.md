@@ -60,6 +60,27 @@ that you have not merged yet is built upon rather than redone.
 Failures, false positives and closed suggestions are forgotten after 90 days, since code changes; open
 and rejected suggestions stay. Finished tasks are not remembered: the audit sees them in the code.
 
+### When other people commit in the meantime
+
+`wet` works on its own branch, but the project does not stand still. At the start of a wave and before
+every task it looks at the base branch, both your local one and the remote one it tracks (a plain
+`git fetch`). When there are new commits it lets the running tasks finish, then:
+
+- **merges them into the audit branch**, in a worktree of its own, and goes on only if the checks pass;
+- **settles the conflicts with the agent** if there are any. Both changes are kept where possible; where
+  they are not, or in doubt, people win. Protected and binary files always take the people's version.
+  The files involved are named in the report, because they deserve a look;
+- **gives up cleanly** if the result does not pass the checks, or if the new commits fail them by
+  themselves: the merge is thrown away, the audit branch stays as it was, and `wet status` and the
+  report say what was not merged and why. The tasks on the files in conflict wait, the others go on. It
+  tries again once in the next wave (not if the agent said that a person has to decide), and whenever
+  somebody commits again;
+- **checks its own queue again.** A task on a file that has just changed is told who changed it and what
+  for, and is dropped if it makes no sense any more. Tasks on files somebody committed to in the last
+  three hours run last.
+
+Your branches are never moved and nothing is ever pushed. `project.follow_base: false` turns all this off.
+
 ### What it will not do
 
 - **Touch your checkout.** No checkout, stash, commit or file change in your working tree, whatever

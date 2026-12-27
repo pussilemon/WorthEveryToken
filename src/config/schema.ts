@@ -362,6 +362,38 @@ export const BacklogSchema = z.object({
   gates_baseline: z.array(GateBaselineSchema).default([]),
   // Notional cost of the audit passes (the one of a task is in its own metrics)
   audit_cost_usd: z.number().min(0).default(0),
+  // What other people committed to the base branch meanwhile and wet merged, the oldest first
+  base_syncs: z
+    .array(
+      z.object({
+        at: z.string().datetime(),
+        ref: z.string(),
+        sha: z.string(),
+        commits: z.number().int().min(0),
+        authors: z.array(z.string()).default([]),
+        subjects: z.array(z.string()).default([]),
+        files: z.array(z.string()).default([]),
+        // Files in conflict that an agent put together: worth a look
+        resolved: z.array(z.string()).default([]),
+        // Tasks that were waiting on files these commits changed: to be checked again before doing them
+        tasks: z.array(z.string()).default([])
+      })
+    )
+    .default([]),
+  // The commits of the base branch wet could not merge: it goes on without them, away from these files
+  base_conflict: z
+    .object({
+      at: z.string().datetime(),
+      ref: z.string(),
+      sha: z.string(),
+      commits: z.number().int().min(0),
+      authors: z.array(z.string()).default([]),
+      files: z.array(z.string()).default([]),
+      reason: z.string(),
+      attempts: z.number().int().min(1).default(1)
+    })
+    .nullable()
+    .default(null),
   // How the last wave ended, for a report written later
   last_wave: z.object({ duration_ms: z.number().min(0), stop_reason: z.string() }).nullable().default(null)
 });
@@ -411,6 +443,8 @@ export const ProjectConfigSchema = z.object({
   root: z.string().default("."),
   // "auto" = the repository's default branch (origin/HEAD, then main/master, then the current HEAD)
   base_branch: z.string().default("auto"),
+  // Take in what others commit to the base branch while wet works (fetching it from its remote), as long as it merges and passes the checks
+  follow_base: z.boolean().default(true),
   audit_branch_prefix: z.string().default("ai-weekend-audit"),
   worktree_dir: z.string().default(".wet/worktrees"),
   // Optional per-project override of execution.max_parallel_workers

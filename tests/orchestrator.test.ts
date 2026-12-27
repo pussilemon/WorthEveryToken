@@ -610,7 +610,7 @@ describe("Orchestrator", () => {
     expect(file).toContain("// and a later change");
   });
 
-  it("goes on from the user's code once the audit branch was merged, and never moves one with work of its own", async () => {
+  it("goes on from the user's code, whether or not the audit branch was merged", async () => {
     saveBacklog(tasksPath(), makeBacklog([makeTask("T-001", ["src/util.js"]), makeTask("T-002", ["src/app.js"])], { audit_passes: 9 }));
     const adapter = makeAdapter({ runTask: editTargets });
     let runs = 0;
@@ -627,12 +627,13 @@ describe("Orchestrator", () => {
     expect(await git(repo, "show", "ai-weekend-audit-test:src/new.js")).toBe("exports.fresh = true;");
     expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
 
-    // Not merged this time: the branch keeps its own commits
+    // Not merged this time: the branch keeps its own commits next to theirs
     fs.writeFileSync(path.join(repo, "src", "other.js"), "exports.other = true;\n");
     await git(repo, "add", ".");
     await git(repo, "commit", "-qm", "another module");
     await orchestrator(adapter).runWave({});
-    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["audit(bug): Task T-002 implementation [T-002]"]);
+    expect(await auditCommits("ai-weekend-audit-test")).toEqual(["Merge main into ai-weekend-audit-test", "audit(bug): Task T-002 implementation [T-002]"]);
+    expect(await git(repo, "show", "ai-weekend-audit-test:src/other.js")).toBe("exports.other = true;");
   });
 
   it("gives a second cycle of the same day its own branch and report", async () => {

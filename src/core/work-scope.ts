@@ -282,6 +282,19 @@ export function runnableTasks(tasks: Task[], config: Scope): Task[] {
   return waiting.filter((t) => !left.has(t.id));
 }
 
+/** The tasks that can run without touching these files: those on one of them wait, and so do the ones that build on them. */
+export function awayFrom(tasks: Task[], files: readonly string[]): Task[] {
+  if (files.length === 0) return tasks;
+  const normalize = (file: string): string => file.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const busy = new Set(files.map(normalize));
+  const waiting = new Set(tasks.filter((t) => t.target_files.some((file) => busy.has(normalize(file)))).map((t) => t.id));
+  for (let before = -1; before !== waiting.size; ) {
+    before = waiting.size;
+    for (const t of tasks) if (t.depends_on.some((id) => waiting.has(id))) waiting.add(t.id);
+  }
+  return tasks.filter((t) => !waiting.has(t.id));
+}
+
 const quote = (text: string): string =>
   text
     .split(/\r?\n/)

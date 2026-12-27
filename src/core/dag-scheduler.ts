@@ -12,7 +12,8 @@ export function wasNeverTried(task: Pick<Task, "status" | "failure_reason">): bo
   return task.status === "skipped" && /^(?:Dependency \S+ failed|Missing dependency|Unmet dependency)/.test(task.failure_reason ?? "");
 }
 
-export type TaskExecutionOutcome = "completed" | "failed" | "skipped" | "aborted";
+/** aborted: the wave must end. deferred: something has to be done first, with no task running; the queue then goes on. */
+export type TaskExecutionOutcome = "completed" | "failed" | "skipped" | "aborted" | "deferred";
 
 export class DagScheduler {
   private readonly maxWorkers: number;
@@ -257,6 +258,9 @@ export class DagScheduler {
                   task.status = "pending";
                   stopScheduling = true;
                   logger.info({ taskId: task.id }, "Task execution aborted externally. Preserved as pending for next wave.");
+                } else if (outcome === "deferred") {
+                  task.status = "pending";
+                  stopScheduling = true;
                 } else if (outcome === "skipped") {
                   task.status = "skipped";
                   failed.add(task.id);

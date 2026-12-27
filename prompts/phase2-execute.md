@@ -10,6 +10,7 @@ The current directory is that worktree. Work only inside it.
 - **Acceptance Criteria:**
 {{ACCEPTANCE_CRITERIA}}
 
+{{CHANGED_SINCE}}
 ## Verification
 After you finish, the orchestrator runs these quality gates and rejects the change if any fails:
 {{QUALITY_GATES}}

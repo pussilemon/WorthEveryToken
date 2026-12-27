@@ -49,6 +49,8 @@ export function makeBacklog(tasks: Task[], overrides: Partial<Backlog> = {}): Ba
     empty_audit_streak: 0,
     gates_baseline: [],
     audit_cost_usd: 0,
+    base_syncs: [],
+    base_conflict: null,
     last_wave: null,
     ...overrides
   };

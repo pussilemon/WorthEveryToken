@@ -51,6 +51,15 @@ export class Reporter {
     md += `## 1. Executive Summary\n\n`;
     md += `- **Audit Branch:** \`${auditBranch}\` (started from \`${backlog.base_branch}\`)\n`;
     if (provider) md += `- **Provider:** ${provider}\n`;
+    for (const sync of backlog.base_syncs) {
+      md += `- **Merged From \`${sync.ref}\`:** ${sync.commits} commit(s) by ${cell(sync.authors.join(", "))} (${sync.at.slice(0, 16).replace("T", " ")} UTC)`;
+      md += sync.resolved.length > 0 ? `; **conflicts settled in ${sync.resolved.map((f) => `\`${f}\``).join(", ")}: worth a look**\n` : "\n";
+    }
+    if (backlog.base_conflict) {
+      const { ref, commits, authors, files, reason } = backlog.base_conflict;
+      md += `- **⚠ Not Merged From \`${ref}\`:** ${commits} new commit(s) by ${cell(authors.join(", "))}: ${cell(reason)}.`;
+      md += files.length > 0 ? ` Tasks on these files wait: ${files.map((f) => `\`${f}\``).join(", ")}\n` : "\n";
+    }
     if (work) md += `- **Asked To Work On:** ${cell(describeWork(work))}\n`;
     if (backlog.last_wave) {
       md += `- **Last Wave Duration:** ${(backlog.last_wave.duration_ms / 60_000).toFixed(1)} minutes\n`;
